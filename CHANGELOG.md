@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Releases: pushing `vX.Y.Z` checks the tag against `pyproject.toml` and CHANGELOG, publishes `:X.Y.Z`, `:X.Y` and `:latest` (signed, with a GitHub Release); the image and the MCP handshake report the stack's version. Before, only `:main` existed and the server reported the mcp library's version.
 - Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
+- Conversion: `.hdr/.img` pairs (Analyze 7.5, NIfTI-1 pairs) now convert to `.nii.gz` with `convert_to_nifti`, which says when left/right is only assumed. Before, no tool could and the assistant wrote its own script.
 
 ### Fixed
 
