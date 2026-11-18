@@ -18,6 +18,7 @@ EXPECTED: dict[str, Effect] = {
     "explore_dicom": "read_only",
     "explore_bids": "read_only",
     "convert_dcm_to_nifti": "writes_new",
+    "convert_to_nifti": "writes_new",
     "build_bids_dataset": "destructive",
     "inspect_nifti": "read_only",
 }

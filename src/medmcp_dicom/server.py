@@ -6,6 +6,7 @@ from mcp.server.fastmcp import FastMCP
 
 from medmcp_dicom import __version__
 from medmcp_dicom.effects import tool_effect
+from medmcp_dicom.tools.analyze import convert_to_nifti
 from medmcp_dicom.tools.bids import build_bids_dataset
 from medmcp_dicom.tools.convert import convert_dcm_to_nifti
 from medmcp_dicom.tools.explore_bids import explore_bids
@@ -23,6 +24,7 @@ mcp.add_tool(explore_bids, **tool_effect("read_only"))
 mcp.add_tool(convert_dcm_to_nifti, **tool_effect("writes_new"))
 mcp.add_tool(build_bids_dataset, **tool_effect("destructive"))
 mcp.add_tool(inspect_nifti, **tool_effect("read_only"))
+mcp.add_tool(convert_to_nifti, **tool_effect("writes_new"))
 
 
 def server_config() -> dict[str, object]:
