@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `convert_dcm_to_nifti`: DICOM SEG objects become NIfTI label maps (voxel value = segment number) with the segment names in the sidecar, read with highdicom; overlapping segments become one mask each. Before, dcm2niix wrote a SEG as a 4D stack of its frames, on the wrong grid and without names.
 - Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
 
 ### Fixed
