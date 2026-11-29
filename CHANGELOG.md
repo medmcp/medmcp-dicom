@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Releases: pushing `vX.Y.Z` checks the tag against `pyproject.toml` and CHANGELOG, publishes `:X.Y.Z`, `:X.Y` and `:latest` (signed, with a GitHub Release); the image and the MCP handshake report the stack's version. Before, only `:main` existed and the server reported the mcp library's version.
+- `convert_dcm_to_nifti`: DICOM SEG objects become NIfTI label maps (voxel value = segment number) with the segment names in the sidecar, read with highdicom; overlapping segments become one mask each. Before, dcm2niix wrote a SEG as a 4D stack of its frames, on the wrong grid and without names.
 - Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
 
 ### Fixed
