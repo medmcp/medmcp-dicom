@@ -4,6 +4,7 @@ from importlib.resources import files as _pkg_files
 
 from mcp.server.fastmcp import FastMCP
 
+from medmcp_dicom import __version__
 from medmcp_dicom.effects import tool_effect
 from medmcp_dicom.tools.bids import build_bids_dataset
 from medmcp_dicom.tools.convert import convert_dcm_to_nifti
@@ -12,6 +13,10 @@ from medmcp_dicom.tools.explore_dicom import explore_dicom
 from medmcp_dicom.tools.inspect_nifti import inspect_nifti
 
 mcp = FastMCP("medmcp-dicom")
+
+# Report this stack's own version in the MCP handshake (serverInfo.version). FastMCP
+# takes no version argument and otherwise reports the mcp library's version.
+mcp._mcp_server.version = __version__  # pyright: ignore[reportPrivateUsage]
 
 mcp.add_tool(explore_dicom, **tool_effect("read_only"))
 mcp.add_tool(explore_bids, **tool_effect("read_only"))
