@@ -1,0 +1,361 @@
+"""Tests for classify_series: MRI weighting/contrast labels from synthetic DICOM headers."""
+
+from pathlib import Path
+from typing import Any
+
+import pydicom
+import pydicom.uid
+import pytest
+from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+from pydicom.sequence import Sequence
+
+from medmcp_dicom.tools._series_rules import SeriesHeader, description_contrast, label_series
+from medmcp_dicom.tools.classify_series import classify_series
+
+# --------------------------------------------------------------------------- helpers
+
+T1_MPRAGE: dict[str, Any] = {
+    "ScanningSequence": ["GR", "IR"],
+    "SequenceVariant": ["SP", "MP"],
+    "SequenceName": "*tfl3d1",
+    "MRAcquisitionType": "3D",
+    "RepetitionTime": 2300,
+    "EchoTime": 2.98,
+    "InversionTime": 900,
+    "FlipAngle": 9,
+    "MagneticFieldStrength": 3,
+}
+
+
+def _write_mr(
+    path: Path,
+    *,
+    series_uid: str,
+    study_uid: str = "1.2.3",
+    patient_id: str = "P1",
+    series_number: str = "1",
+    instance: int = 1,
+    position: float = 0.0,
+    modality: str = "MR",
+    tags: dict[str, Any] | None = None,
+) -> None:
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = pydicom.uid.MRImageStorage
+    meta.MediaStorageSOPInstanceUID = pydicom.uid.generate_uid()
+    meta.TransferSyntaxUID = pydicom.uid.ExplicitVRLittleEndian
+    ds = FileDataset(str(path), {}, file_meta=meta, preamble=b"\x00" * 128)
+    ds.PatientID = patient_id
+    ds.PatientName = f"Doe^{patient_id}"
+    ds.StudyInstanceUID = study_uid
+    ds.StudyDate = "20240101"
+    ds.SeriesInstanceUID = series_uid
+    ds.SeriesNumber = series_number
+    ds.InstanceNumber = instance
+    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+    ds.SOPClassUID = meta.MediaStorageSOPClassUID
+    ds.Modality = modality
+    ds.ImageType = ["ORIGINAL", "PRIMARY", "M", "ND"]
+    ds.ImagePositionPatient = [0.0, 0.0, position]
+    for key, value in (tags or {}).items():
+        setattr(ds, key, value)
+    pydicom.dcmwrite(str(path), ds)  # type: ignore[misc]
+
+
+def _series(root: Path, name: str, n: int = 3, **kwargs: Any) -> str:
+    uid = pydicom.uid.generate_uid()
+    folder = root / name
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in range(n):
+        _write_mr(folder / f"{i}.dcm", series_uid=uid, instance=i + 1, position=float(i), **kwargs)
+    return uid
+
+
+def _all_series(result: dict[str, Any]) -> list[dict[str, Any]]:
+    return [s for p in result["patients"] for st in p["studies"] for s in st["series"]]
+
+
+def _one(root: Path) -> dict[str, Any]:
+    (series,) = _all_series(classify_series(root))
+    return series
+
+
+def _hdr(**kw: Any) -> SeriesHeader:
+    return SeriesHeader(**kw)
+
+
+# --------------------------------------------------------------------------- weighting rules
+
+
+@pytest.mark.parametrize(
+    ("header", "weighting", "detail"),
+    [
+        (
+            _hdr(
+                scanning_sequence=["GR", "IR"],
+                te_ms=3,
+                tr_ms=2300,
+                ti_ms=900,
+                flip_deg=9,
+                field_t=3,
+            ),
+            "T1w",
+            None,
+        ),
+        (_hdr(scanning_sequence=["SE"], te_ms=12, tr_ms=550), "T1w", None),
+        (_hdr(scanning_sequence=["SE"], te_ms=100, tr_ms=4000), "T2w", None),
+        (_hdr(scanning_sequence=["SE"], te_ms=15, tr_ms=3000), "PD", None),
+        (_hdr(scanning_sequence=["SE", "IR"], te_ms=120, tr_ms=9000, ti_ms=2500), "FLAIR", None),
+        (_hdr(scanning_sequence=["SE", "IR"], te_ms=60, tr_ms=4000, ti_ms=160), "other", "STIR"),
+        # 3D variable-flip TSE (SPACE): nominal flip ignored, TE decides
+        (
+            _hdr(
+                scanning_sequence=["SE"],
+                acquisition_type="3D",
+                sequence_name="*spc3d1",
+                te_ms=400,
+                tr_ms=3200,
+                flip_deg=120,
+            ),
+            "T2w",
+            None,
+        ),
+        # VIBE-like spoiled GRE at 3 T: flip 10 deg >> 1.3 x Ernst (~4.7 deg)
+        (_hdr(scanning_sequence=["GR"], te_ms=1.5, tr_ms=4, flip_deg=10, field_t=3), "T1w", None),
+        (_hdr(scanning_sequence=["GR"], te_ms=4, tr_ms=500, flip_deg=10, field_t=1.5), "PD", None),
+        (
+            _hdr(scanning_sequence=["GR"], te_ms=20, tr_ms=600, flip_deg=20, field_t=1.5),
+            "other",
+            "T2*w",
+        ),
+        (
+            _hdr(
+                scanning_sequence=["GR"],
+                te_ms=20,
+                tr_ms=28,
+                flip_deg=15,
+                field_t=3,
+                image_types=[["ORIGINAL", "PRIMARY", "SWI", "NORM"]],
+            ),
+            "SWI",
+            None,
+        ),
+        (_hdr(scanning_sequence=["EP"], te_ms=80, tr_ms=5000, b_values=[0, 1000]), "DWI", None),
+        (_hdr(image_types=[["DERIVED", "PRIMARY", "DIFFUSION", "ADC"]]), "ADC", None),
+        (
+            _hdr(scanning_sequence=["EP"], te_ms=45, tr_ms=2000, instances=600, positions=20),
+            "other",
+            "dynamic T2*-weighted EPI (DSC perfusion or BOLD)",
+        ),
+        (_hdr(acquisition_contrast="FLUID_ATTENUATED"), "FLAIR", None),
+        (
+            _hdr(
+                scanning_sequence=["GR"],
+                te_ms=3.6,
+                tr_ms=22,
+                flip_deg=18,
+                field_t=3,
+                sequence_name="*fl3d1r_t70",
+            ),
+            "other",
+            "angiography (TOF)",
+        ),
+    ],
+)
+def test_weighting_rules(header: SeriesHeader, weighting: str, detail: str | None) -> None:
+    """Acquisition physics and ImageType give the expected weighting."""
+    label = label_series(header)
+    assert label.weighting == weighting
+    assert label.weighting_detail == detail
+    assert all(e.as_dict()["source"] == "dicom_header" for e in label.evidence)
+
+
+def test_description_only_weighting_needs_review() -> None:
+    """With no usable acquisition tags the description decides, and the series is flagged."""
+    label = label_series(_hdr(description="AX FLAIR"))
+    assert label.weighting == "FLAIR"
+    assert label.needs_review
+    assert any("free-text" in r for r in label.review_reasons)
+
+
+def test_description_conflict_needs_review() -> None:
+    """Physics says T2w, description says T1: keep the physics label, flag the conflict."""
+    label = label_series(
+        _hdr(scanning_sequence=["SE"], te_ms=100, tr_ms=4000, description="T1 post")
+    )
+    assert label.weighting == "T2w"
+    assert any("description suggests T1w" in r for r in label.review_reasons)
+
+
+def test_nothing_known_is_unknown() -> None:
+    """No tags and no description: unknown, flagged."""
+    label = label_series(_hdr())
+    assert label.weighting == "unknown"
+    assert label.contrast == "unknown"
+    assert label.needs_review
+
+
+# --------------------------------------------------------------------------- contrast rules
+
+
+@pytest.mark.parametrize(
+    ("text", "post"),
+    [
+        ("T1 MPRAGE POST", True),
+        ("t1_se_tra+C", True),
+        ("AX T1 +GD", True),
+        ("T1 KM tra", True),
+        ("T1 posterior fossa", False),
+        ("T1 PRE", False),
+        ("t1 axial", False),
+    ],
+)
+def test_description_contrast_tokens(text: str, post: bool) -> None:
+    """Post-contrast keywords are found; 'posterior' is not 'post'."""
+    found, _pre = description_contrast(text)
+    assert bool(found) is post
+
+
+def test_pre_keyword_is_a_hint_not_no() -> None:
+    """'PRE' in the description is recorded but contrast stays unknown, never 'no'."""
+    label = label_series(_hdr(description="T1 PRE", scanning_sequence=["SE"], te_ms=10, tr_ms=500))
+    assert label.contrast == "unknown"
+    assert any(e.points_to == "pre (hint)" for e in label.evidence)
+
+
+# --------------------------------------------------------------------------- tool, on files
+
+
+def test_contrast_agent_tag_gives_yes(tmp_path: Path) -> None:
+    """A filled ContrastBolusAgent makes contrast 'yes' with that tag as evidence."""
+    _series(tmp_path, "s1", tags={**T1_MPRAGE, "ContrastBolusAgent": "Gadovist 7.5 ml"})
+    s = _one(tmp_path)
+    assert s["weighting"] == "T1w"
+    assert s["contrast"] == "yes"
+    assert any("ContrastBolusAgent" in e["from"] for e in s["evidence"])
+    assert s["label_source"] == "dicom_header"
+
+
+def test_anonymised_blank_contrast_tag_is_unknown(tmp_path: Path) -> None:
+    """De-identified: blank agent, no description. Weighting stays, contrast unknown, not 'no'."""
+    _series(tmp_path, "s1", tags={**T1_MPRAGE, "ContrastBolusAgent": ""})
+    s = _one(tmp_path)
+    assert s["weighting"] == "T1w"
+    assert s["contrast"] == "unknown"
+    assert s["needs_review"]
+    assert any("pre- or post-contrast is not known" in r for r in s["review_reasons"])
+
+
+def test_placeholder_none_is_not_no(tmp_path: Path) -> None:
+    """ContrastBolusAgent='NONE' is a placeholder; contrast stays unknown with a note."""
+    _series(tmp_path, "s1", tags={**T1_MPRAGE, "ContrastBolusAgent": "NONE"})
+    s = _one(tmp_path)
+    assert s["contrast"] == "unknown"
+    assert any("placeholder" in e["rule"] for e in s["evidence"])
+
+
+def test_repeated_t1_protocol_marks_later_series(tmp_path: Path) -> None:
+    """Same T1w protocol twice in one study, no other evidence: the later one is 'yes', flagged."""
+    _series(tmp_path, "pre", series_number="3", tags={**T1_MPRAGE, "AcquisitionTime": "101000"})
+    _series(tmp_path, "post", series_number="9", tags={**T1_MPRAGE, "AcquisitionTime": "103000"})
+    pre, post = _all_series(classify_series(tmp_path))
+    assert (pre["series_number"], post["series_number"]) == ("3", "9")
+    assert pre["contrast"] == "unknown"
+    assert any(e["points_to"] == "pre (hint)" for e in pre["evidence"])
+    assert post["contrast"] == "yes"
+    assert any("repeated protocol" in r for r in post["review_reasons"])
+
+
+def test_diffusion_from_instance_b_values(tmp_path: Path) -> None:
+    """b-values collected over all instances make a DWI series."""
+    uid = pydicom.uid.generate_uid()
+    for i, b in enumerate([0, 1000, 1000]):
+        _write_mr(
+            tmp_path / f"{i}.dcm",
+            series_uid=uid,
+            instance=i + 1,
+            tags={
+                "ScanningSequence": "EP",
+                "EchoTime": 80,
+                "RepetitionTime": 5000,
+                "DiffusionBValue": b,
+            },
+        )
+    s = _one(tmp_path)
+    assert s["weighting"] == "DWI"
+
+
+def test_derived_flags(tmp_path: Path) -> None:
+    """ADC maps and localizers are flagged as derived."""
+    _series(tmp_path, "adc", tags={"ImageType": ["DERIVED", "PRIMARY", "DIFFUSION", "ADC"]})
+    _series(
+        tmp_path,
+        "loc",
+        series_number="2",
+        tags={"ImageType": ["ORIGINAL", "PRIMARY", "LOCALIZER"], "SeriesDescription": "localizer"},
+    )
+    by_num = {s["series_number"]: s for s in _all_series(classify_series(tmp_path))}
+    assert by_num["1"]["weighting"] == "ADC"
+    assert by_num["1"]["derived"] is True
+    assert (by_num["2"]["weighting"], by_num["2"]["weighting_detail"]) == ("other", "localizer")
+    assert by_num["2"]["derived"] is True
+
+
+def test_field_strength_from_imaging_frequency(tmp_path: Path) -> None:
+    """Without MagneticFieldStrength the Ernst test uses ImagingFrequency / 42.577."""
+    tags = {
+        "ScanningSequence": "GR",
+        "RepetitionTime": 4,
+        "EchoTime": 1.5,
+        "FlipAngle": 10,
+        "ImagingFrequency": 123.2,
+    }
+    _series(tmp_path, "s1", tags=tags)
+    s = _one(tmp_path)
+    assert s["weighting"] == "T1w"
+    assert any("ImagingFrequency" in e["from"] for e in s["evidence"])
+
+
+def test_enhanced_mr_contrast_usage(tmp_path: Path) -> None:
+    """Enhanced MR: AcquisitionContrast + ContrastBolusUsageSequence (agent administered)."""
+    usage = Dataset()
+    usage.ContrastBolusAgentAdministered = "YES"
+    _series(
+        tmp_path,
+        "s1",
+        n=1,
+        tags={"AcquisitionContrast": "T1", "ContrastBolusUsageSequence": Sequence([usage])},
+    )
+    s = _one(tmp_path)
+    assert (s["weighting"], s["contrast"]) == ("T1w", "yes")
+
+
+def test_image_fields_reserved_and_phi_hidden(tmp_path: Path) -> None:
+    """Image-based fields exist (null) for a later image check; patient IDs are pseudonymised."""
+    _series(tmp_path, "s1", patient_id="REAL-ID", tags=T1_MPRAGE)
+    result = classify_series(tmp_path)
+    s = _all_series(result)[0]
+    assert (s["image_weighting"], s["image_contrast"], s["agreement"]) == (None, None, None)
+    assert result["patients"][0]["patient_id"] == "PATIENT_001"
+    assert "REAL-ID" not in str(result)
+
+
+def test_non_mr_skipped_and_summary(tmp_path: Path) -> None:
+    """CT series are counted, not labelled; summary counts weighting and contrast."""
+    _series(tmp_path, "ct", modality="CT")
+    _series(
+        tmp_path,
+        "t2",
+        series_number="2",
+        tags={"ScanningSequence": "SE", "EchoTime": 100, "RepetitionTime": 4000},
+    )
+    result = classify_series(tmp_path, summary_only=True)
+    assert result["patients"] == []
+    assert result["summary"]["non_mr_series_skipped"] == 1
+    assert result["summary"]["weighting_counts"] == {"T2w": 1}
+    assert result["summary"]["contrast_unknown"] == 1
+
+
+def test_missing_directory_raises(tmp_path: Path) -> None:
+    """A path that is not a directory is an error, not an empty result."""
+    with pytest.raises(ValueError, match="not a directory"):
+        classify_series(tmp_path / "nope")

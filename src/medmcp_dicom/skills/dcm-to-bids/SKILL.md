@@ -35,6 +35,13 @@ not placeholders:
 confirmation). A different dataset name counts as a reply — confirm again with
 the updated name before proceeding.**
 
+### Step 1b — Check the sequence labels (MR data)
+
+Before converting MR data, call `classify_series(dicom_root)` and follow its `_render`.
+Series with `needs_review` (unknown weighting, conflicting evidence, T1w with unknown
+contrast) go to the user for confirmation. Contrast `unknown` is not "no contrast":
+only add a BIDS `ce-` label when contrast is `yes` or the user confirms it.
+
 ### Step 2 — Full BIDS conversion
 
 Call `build_bids_dataset(dicom_root, output_dir, dataset_name, anonymize=True)`.

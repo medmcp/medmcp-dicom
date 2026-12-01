@@ -20,6 +20,7 @@ DICOM data discovery, conversion, and BIDS organisation tools for the [medmcp](h
 | Tool name | Description | Inputs | Outputs |
 |---|---|---|---|
 | `explore_dicom` | Scan a directory tree and return a structured inventory of DICOM data grouped by Patient → Study → Series | `root_dir: Path`, `include_phi: bool = False`, `summary_only: bool = True` | `{"summary": {...}, "patients": [...], "_render": "..."}` |
+| `classify_series` | Label every MRI series from its DICOM headers: weighting (T1w/T2w/FLAIR/PD/DWI/ADC/SWI/other/unknown), contrast (`yes` or `unknown`, never `no` from an empty tag), derived flag, `needs_review` with reasons, and the header fields behind each label (`evidence`). `image_weighting`/`image_contrast`/`agreement` are reserved for a later image check | `root_dir: Path`, `include_phi: bool = False`, `summary_only: bool = False` | `{"summary": {...}, "patients": [...], "_render": "..."}` |
 | `explore_bids` | Scan a BIDS dataset directory and return a structured inventory grouped by Subject → Session → Datatype | `bids_dir: Path`, `summary_only: bool = True` | `{"summary": {...}, "subjects": [...], "_render": "..."}` |
 | `convert_dcm_to_nifti` | Convert all DICOM series in a directory to compressed NIfTI (`.nii.gz`) with JSON sidecars. For single-study use; for full datasets use `build_bids_dataset` | `input_dir: Path`, `output_dir: Path` | `{"converted": [...] (only files written by this call), "total_series": N, "already_in_output_dir": [...], "warnings": [...], "_render": "..."}` |
 | `build_bids_dataset` | Convert a DICOM directory tree into a BIDS-organised dataset. Load the `dcm-to-bids` skill before calling | `dicom_root: Path`, `output_dir: Path`, `dataset_name: str \| None = None`, `anonymize: bool = True` | `{"output_dir": "...", "subjects": N, "sessions": N, "files_created": N, ..., "_render": "..."}` |
@@ -44,7 +45,7 @@ redistributes the `dcm2niix` binary. Each is used under its own license:
 | Tool | Used by | Source | License |
 |---|---|---|---|
 | dcm2niix | `convert_dcm_to_nifti`, `build_bids_dataset` | [`dcm2niix`](https://github.com/rordenlab/dcm2niix) package dependency, invoked as a subprocess (baked into the image) | [BSD-3-Clause](https://github.com/rordenlab/dcm2niix/blob/master/license.txt) |
-| pydicom | `explore_dicom`, DICOM header reading | [`pydicom`](https://github.com/pydicom/pydicom) package dependency | [MIT](https://github.com/pydicom/pydicom/blob/main/LICENSE) |
+| pydicom | `explore_dicom`, `classify_series`, DICOM header reading | [`pydicom`](https://github.com/pydicom/pydicom) package dependency | [MIT](https://github.com/pydicom/pydicom/blob/main/LICENSE) |
 | nibabel | `inspect_nifti`, `explore_bids`, `convert_to_nifti` | [`nibabel`](https://github.com/nipy/nibabel) package dependency | [MIT](https://github.com/nipy/nibabel/blob/master/COPYING) |
 
 No pretrained model weights are bundled or redistributed — this stack runs no models.
