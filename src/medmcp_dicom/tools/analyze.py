@@ -1,4 +1,4 @@
-"""Analyze 7.5 / NIfTI-1 pair (.hdr/.img) to .nii.gz conversion."""
+"""Analyze 7.5 / NIfTI-1 pair (.hdr/.img) and FreeSurfer .mgz/.mgh to .nii.gz conversion."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from nibabel.openers import ImageOpener
 from nibabel.volumeutils import array_to_file
 
 _HDR, _IMG = ".hdr", ".img"
+_MGH = (".mgz", ".mgh")
 
 
 def _pair_stem(path: Path) -> str | None:
@@ -138,29 +139,96 @@ def _write_nii_gz(img: Any, out: Path) -> None:
     tmp.replace(out)
 
 
+def _is_mgh(path: Path) -> bool:
+    return path.suffix.lower() in _MGH
+
+
+def _mgh_ras_good(path: Path) -> bool:
+    """The file's own goodRASFlag; nibabel resets it to 1 when it substitutes the default."""
+    fobj: Any
+    with ImageOpener(str(path), "rb") as fobj:
+        head: bytes = fobj.read(30)
+    return int.from_bytes(head[28:30], "big", signed=True) == 1
+
+
+def describe_mgh(img: Any, path: Path) -> dict[str, Any]:
+    """Like describe_pair for a FreeSurfer volume; frames and TR for 4D files."""
+    hdr: Any = img.header
+    codes: Any = nib.aff2axcodes(img.affine)  # type: ignore[reportUnknownMemberType]
+    orientation = "".join(str(c) for c in codes)
+    assumed = not _mgh_ras_good(path)
+    frames = int(img.shape[3]) if len(img.shape) > 3 else 1
+    warnings: list[str] = []
+    if assumed:
+        warnings.append(
+            "orientation and voxel size unknown: MGH header marks them invalid; "
+            f"assumed {orientation}, 1 mm"
+        )
+    if frames > 1:
+        warnings.append(f"{frames} frames kept as the 4th dimension of one 4D .nii.gz")
+    return {
+        "header_type": "FreeSurfer MGZ" if path.suffix.lower() == ".mgz" else "FreeSurfer MGH",
+        "qform_code": 1,
+        "sform_code": 1,
+        "orientation": orientation,
+        "orientation_assumed": assumed,
+        "spm_mat_sidecar": False,
+        "frames": frames,
+        "tr_ms": float(hdr["tr"]),
+        "warnings": warnings,
+    }
+
+
+def _write_mgh_nii_gz(img: Any, out: Path) -> None:
+    """Write a MGH/MGZ volume as .nii.gz: same values, dtype, affine and voxel size."""
+    data: Any = np.asanyarray(img.dataobj)  # MGH stores no scaling: raw == values
+    data = data.astype(data.dtype.newbyteorder("<"), copy=False)
+    affine: Any = img.affine
+    nii: Any = nib.Nifti1Image(data, affine)  # type: ignore[reportUnknownMemberType]
+    hdr: Any = nii.header
+    hdr.set_qform(affine, 1)  # MGH vox2ras is scanner RAS
+    hdr.set_sform(affine, 1)
+    zooms = [float(z) for z in img.header["delta"]]
+    if data.ndim > 3:
+        tr = float(img.header["tr"])
+        zooms.append(tr if tr > 0 else 1.0)
+        hdr.set_xyzt_units("mm", "msec" if tr > 0 else "unknown")
+    else:
+        hdr.set_xyzt_units("mm")
+    hdr.set_zooms(zooms + [1.0] * (data.ndim - len(zooms)))
+    hdr.set_slope_inter(np.nan, np.nan)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(".part-" + out.name)  # keeps .nii.gz so it is gzipped
+    nib.save(nii, str(tmp))  # type: ignore[reportUnknownMemberType]
+    tmp.replace(out)
+
+
 def convert_to_nifti(
     input_path: Path,
     output_dir: Path | None = None,
     recursive: bool = False,
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Convert Analyze 7.5 / NIfTI-1 pairs (.hdr + .img) to .nii.gz.
+    """Convert Analyze 7.5 / NIfTI-1 pairs (.hdr + .img) and FreeSurfer .mgz/.mgh to .nii.gz.
 
-    Use this for hdr/img pairs (Analyze, SPM, OASIS ``*.nifti.hdr``) instead of writing a
-    script. For DICOM use ``convert_dcm_to_nifti``. Keeps voxel size, data type, scaling
-    and 4D shape; reports per file whether the orientation is real or only assumed.
+    Use this for hdr/img pairs (Analyze, SPM, OASIS ``*.nifti.hdr``) and FreeSurfer volumes
+    (``aseg.mgz``, ``aparc+aseg.mgz``, ``T1.mgz``, ``orig.mgz``) instead of writing a script.
+    No FreeSurfer install needed. For DICOM use ``convert_dcm_to_nifti``. Keeps affine, voxel
+    size, data type (label maps stay integer), scaling and 4D shape (MGH frames become the 4th
+    dimension); reports per file whether the orientation is real or only assumed.
     Never touches the source files; existing outputs are skipped unless ``overwrite``.
 
     Args:
-        input_path: A .hdr or .img file of a pair, or a folder of pairs.
+        input_path: A .hdr/.img file of a pair, a .mgz/.mgh file, or a folder of them.
         output_dir: Where to write. Default: a new sibling folder ``<folder>_nifti``.
-        recursive: For a folder, also convert pairs in subfolders (layout kept).
+        recursive: For a folder, also convert files in subfolders (layout kept).
         overwrite: Replace existing .nii.gz outputs.
 
     Returns:
         Dict with tell_the_user (plain warnings, say first), written (only files this
         call wrote, with header_type, orientation, orientation_assumed, qform/sform
-        codes), skipped (with reason), output_dir and _render.
+        codes, shape, dtype; frames and tr_ms for .mgz/.mgh), skipped (with reason),
+        output_dir and _render.
     """
     src = Path(input_path).expanduser().resolve()
     if not src.exists():
@@ -173,42 +241,54 @@ def convert_to_nifti(
     )
 
     if src.is_dir():
-        files = src.rglob("*") if recursive else src.iterdir()
-        hdrs = sorted(p for p in files if p.is_file() and p.suffix.lower() == _HDR)
-        orphans = sorted(
-            p
-            for p in (src.rglob("*") if recursive else src.iterdir())
-            if p.is_file() and p.suffix.lower() == _IMG and _partner(p, _HDR) is None
-        )
+        files = [p for p in (src.rglob("*") if recursive else src.iterdir()) if p.is_file()]
+        sources = sorted(p for p in files if p.suffix.lower() == _HDR or _is_mgh(p))
+        orphans = sorted(p for p in files if p.suffix.lower() == _IMG and _partner(p, _HDR) is None)
+    elif _is_mgh(src):
+        sources, orphans = [src], []
     else:
         if _pair_stem(src) is None:
-            raise ValueError(f"not a .hdr/.img file: {src}")
+            raise ValueError(f"not a .hdr/.img/.mgz/.mgh file: {src}")
         hdr = src if src.suffix.lower() == _HDR else _partner(src, _HDR)
-        hdrs = [hdr] if hdr else []
+        sources = [hdr] if hdr else []
         orphans = [] if hdr else [src]
 
     written: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = [
         {"source": str(p), "reason": "no matching .hdr"} for p in orphans
     ]
-    for hdr in hdrs:
-        if _partner(hdr, _IMG) is None:
-            skipped.append({"source": str(hdr), "reason": "no matching .img"})
+    claimed: dict[Path, Path] = {}
+    for source in sources:
+        mgh = _is_mgh(source)
+        if not mgh and _partner(source, _IMG) is None:
+            skipped.append({"source": str(source), "reason": "no matching .img"})
             continue
-        out = out_dir / hdr.parent.relative_to(root) / _out_name(hdr)
+        name = source.name[: -len(source.suffix)] + ".nii.gz" if mgh else _out_name(source)
+        out = out_dir / source.parent.relative_to(root) / name
+        if out in claimed:
+            skipped.append(
+                {"source": str(source), "reason": f"same output name as {claimed[out].name}"}
+            )
+            continue
         if out.exists() and not overwrite:
-            skipped.append({"source": str(hdr), "reason": f"output exists: {out}"})
+            skipped.append({"source": str(source), "reason": f"output exists: {out}"})
             continue
         try:
-            img, mat_present = load_pair(hdr)
-            info = describe_pair(img, mat_present)
-            _write_nii_gz(img, out)
+            if mgh:
+                img: Any = nib.load(str(source))  # type: ignore[reportUnknownMemberType]
+                info = describe_mgh(img, source)
+                _write_mgh_nii_gz(img, out)
+            else:
+                img, mat_present = load_pair(source)
+                info = describe_pair(img, mat_present)
+                _write_nii_gz(img, out)
         except Exception as exc:
-            skipped.append({"source": str(hdr), "reason": f"could not convert: {exc}"})
+            skipped.append({"source": str(source), "reason": f"could not convert: {exc}"})
             continue
+        claimed[out] = source
         written.append(
             {
-                "source": str(hdr),
+                "source": str(source),
                 "output": str(out),
                 "shape": [int(d) for d in img.shape],
                 "dtype": str(img.get_data_dtype().name),
@@ -226,7 +306,7 @@ def convert_to_nifti(
     tell = [t[:120] for t in tell[:5]]
 
     render = (
-        f"Converted {len(written)} pair(s) to .nii.gz in: {out_dir}\n"
+        f"Converted {len(written)} file(s) to .nii.gz in: {out_dir}\n"
         "Say each 'tell_the_user' line first, word for word.\n"
         "Then a table: Source | Output | Header type | Orientation | Assumed?\n"
         "List 'skipped' with reasons if any. NEXT ACTION: show this, then stop."
