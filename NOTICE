@@ -27,6 +27,9 @@ section of README.md).
     the distributed package.
     Upstream states that dcm2niix is developed for research purposes only and
     is not a clinical tool, which matches this project's own position.
+    classify_series reimplements, in Python, the MR weighting rules of dcm2niix's
+    MRWeightingGuess (AcquisitionContrast first; spin-echo TE/TR thresholds;
+    gradient-echo Ernst-angle and T2* tests scaled by field strength).
 
   - pydicom (explore_dicom, and DICOM header reading throughout) — pure-Python
     DICOM library. MIT. https://github.com/pydicom/pydicom

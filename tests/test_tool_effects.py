@@ -16,6 +16,7 @@ from medmcp_dicom.server import mcp
 
 EXPECTED: dict[str, Effect] = {
     "explore_dicom": "read_only",
+    "classify_series": "read_only",
     "explore_bids": "read_only",
     "convert_dcm_to_nifti": "writes_new",
     "convert_to_nifti": "writes_new",

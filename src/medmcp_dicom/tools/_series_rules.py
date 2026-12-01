@@ -1,0 +1,615 @@
+"""Header rules that label an MRI series: weighting, contrast, derived.
+
+Pure functions over :class:`SeriesHeader` (no file access), so the rules can be tested
+with synthetic headers. Every label carries its evidence; every evidence item names the
+header field(s) it was read from.
+
+Weighting follows the order of dcm2niix's ``MRWeightingGuess`` (BSD-3-Clause,
+github.com/rordenlab/dcm2niix, ``console/nii_dicom_batch.cpp``): the standard
+AcquisitionContrast (0008,9209) first, then sequence physics: spin echo by TE/TR,
+gradient echo by an Ernst-angle test scaled with field strength. Inversion recovery,
+diffusion, perfusion, SWI and derived maps are recognised before that from
+ScanningSequence, TI, b-values and ImageType.
+
+Contrast is ``"yes"`` or ``"unknown"``, never ``"no"``: an empty ContrastBolusAgent
+is what de-identification and most scanners leave behind, so it proves nothing.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+Weighting = Literal["T1w", "T2w", "FLAIR", "PD", "DWI", "ADC", "SWI", "other", "unknown"]
+Contrast = Literal["yes", "unknown"]
+
+LABEL_SOURCE = "dicom_header"
+
+# Ernst-angle / T2* constants from dcm2niix MRWeightingGuess.
+_T2_TE_MS = 45.0  # spin echo: TE >= 45 ms is T2-weighted
+_T1_TR_MS = 1000.0  # spin echo: short TE and TR <= 1 s is T1-weighted
+_FLAIR_TI_MS = 1400.0  # inversion recovery: TI above this nulls fluid (FLAIR)
+_STIR_TI_MS = 300.0  # inversion recovery: TI below this nulls fat (STIR)
+
+_NONE_LIKE = frozenset({"", "NONE", "NO", "N/A", "NA", "-", "0", "NIL", "NOT USED", "NO CONTRAST"})
+
+
+@dataclass
+class SeriesHeader:
+    """The header fields the rules read, for one series (from its instances)."""
+
+    description: str = ""
+    protocol: str = ""
+    scanning_sequence: list[str] = field(default_factory=lambda: [])
+    sequence_variant: list[str] = field(default_factory=lambda: [])
+    scan_options: list[str] = field(default_factory=lambda: [])
+    sequence_name: str = ""
+    acquisition_type: str = ""  # MRAcquisitionType: 2D / 3D
+    tr_ms: float | None = None
+    te_ms: float | None = None
+    ti_ms: float | None = None
+    flip_deg: float | None = None
+    field_t: float | None = None
+    field_from: str = ""  # which tag gave field_t
+    acquisition_contrast: str = ""  # (0008,9209), enhanced MR only
+    image_types: list[list[str]] = field(default_factory=lambda: [])  # distinct ImageType values
+    b_values: list[float] = field(default_factory=lambda: [])  # distinct, from any b-value tag
+    b_value_tag: str = ""
+    instances: int = 0
+    positions: int = 0  # distinct slice positions
+    temporal_positions: int = 0  # NumberOfTemporalPositions
+    contrast_tags: dict[str, str] = field(default_factory=lambda: {})  # keyword -> value
+
+
+@dataclass
+class Evidence:
+    """One piece of evidence: which label it supports and which header fields say so."""
+
+    label: Literal["weighting", "contrast", "derived"]
+    points_to: str
+    fields: str
+    rule: str
+
+    def as_dict(self) -> dict[str, str]:
+        """JSON-ready form; ``source`` is always the DICOM header."""
+        return {
+            "label": self.label,
+            "points_to": self.points_to,
+            "from": self.fields,
+            "rule": self.rule,
+            "source": LABEL_SOURCE,
+        }
+
+
+@dataclass
+class SeriesLabel:
+    """Result of the header rules for one series."""
+
+    weighting: Weighting = "unknown"
+    weighting_detail: str | None = None
+    contrast: Contrast = "unknown"
+    derived: bool = False
+    review_reasons: list[str] = field(default_factory=lambda: [])
+    evidence: list[Evidence] = field(default_factory=lambda: [])
+
+    @property
+    def needs_review(self) -> bool:
+        """True when any rule left the label unknown or found conflicting evidence."""
+        return bool(self.review_reasons)
+
+
+# ----------------------------------------------------------------------------- text
+
+
+def _tokens(text: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z0-9+*]+", text.lower()) if t}
+
+
+def _all_image_type_tokens(h: SeriesHeader) -> set[str]:
+    return {t.strip().upper() for it in h.image_types for t in it if t.strip()}
+
+
+def _fmt(v: float | None, unit: str) -> str:
+    if v is None:
+        return "—"
+    return f"{v:g} {unit}"
+
+
+def description_weighting(text: str) -> tuple[str, str] | None:
+    """(weighting, detail) suggested by free text (SeriesDescription/ProtocolName), or None."""
+    t = text.lower()
+    tok = _tokens(text)
+    if (
+        tok & {"scout", "localizer", "localiser", "survey", "loc", "3plane", "aahead"}
+        or "scout" in t
+    ):
+        return "other", "localizer"
+    if "t1" in t and "flair" in t:
+        return "T1w", "T1 FLAIR"
+    if "flair" in t or "tirm" in t:
+        return "FLAIR", ""
+    if "adc" in tok or "apparent" in t:
+        return "ADC", ""
+    if tok & {"dwi", "diff", "dti", "trace", "diffusion"} or "diff" in t or "dwi" in t:
+        return "DWI", ""
+    if tok & {"swi", "swan", "swip", "venobold"} or "swi" in t or "swan" in t:
+        return "SWI", ""
+    if tok & {"perf", "perfusion", "dsc", "dce", "bolus"} or "perf" in t:
+        return "other", "perfusion"
+    if tok & {"tof", "mra", "angio"}:
+        return "other", "angiography"
+    if "stir" in tok:
+        return "other", "STIR"
+    if "t2*" in t or tok & {"t2star", "gre", "hemo", "t2s"}:
+        return "other", "T2*w"
+    if (
+        tok & {"t1", "t1w", "mprage", "spgr", "bravo", "tfl", "vibe", "fspgr", "tfe"}
+        or "t1" in t
+        or "mprage" in t
+    ):
+        return "T1w", ""
+    if tok & {"t2", "t2w", "frfse", "space", "cube"} or "t2" in t:
+        return "T2w", ""
+    if tok & {"pd", "pdw", "proton"}:
+        return "PD", ""
+    return None
+
+
+_POST_TOKENS = frozenset(
+    {"post", "+c", "c+", "gd", "gad", "gado", "gadolinium", "km", "ce", "contrast", "kontrast",
+     "enhanced", "postcontrast", "postgad", "postgd", "bolus", "mdc"}
+)  # fmt: skip
+_PRE_TOKENS = frozenset(
+    {"pre", "nativ", "native", "noncontrast", "precontrast", "w/o", "without", "plain"}
+)
+
+
+def description_contrast(text: str) -> tuple[list[str], list[str]]:
+    """Tokens in free text that suggest post-contrast / pre-contrast."""
+    low = text.lower()
+    tok = _tokens(low)
+    post = sorted(tok & {p.lower() for p in _POST_TOKENS})
+    # glued forms: "+gd", "post_gad", "t1+c", "postkm"
+    for pat, name in (
+        (r"\+ ?c\b", "+C"),
+        (r"\+ ?gd", "+GD"),
+        (r"post(?!er)", "post"),
+        (r"gado", "gado"),
+    ):
+        if re.search(pat, low) and name.lower() not in post:
+            post.append(name)
+    pre = sorted(tok & _PRE_TOKENS)
+    return post, pre
+
+
+# ----------------------------------------------------------------------------- weighting
+
+
+def _seq_str(h: SeriesHeader) -> str:
+    return "\\".join(h.scanning_sequence) or "—"
+
+
+def _is_variable_flip(h: SeriesHeader) -> bool:
+    name = h.sequence_name.lower()
+    return h.acquisition_type.upper() == "3D" and (
+        any(k in name for k in ("spc", "space", "cube", "vista", "vfl", "tse3d"))
+        or ("SE" in h.scanning_sequence and "GR" not in h.scanning_sequence)
+    )
+
+
+def _field_strength(h: SeriesHeader) -> float | None:
+    if h.field_t is None or h.field_t <= 0:
+        return None
+    return h.field_t
+
+
+def _physics_weighting(h: SeriesHeader, label: SeriesLabel) -> None:
+    """Fill label.weighting from acquisition physics (dcm2niix-style rules)."""
+    ss = {s.upper() for s in h.scanning_sequence}
+    te, tr, ti, fa = h.te_ms, h.tr_ms, h.ti_ms, h.flip_deg
+    is_ir = "IR" in ss or (ti is not None and ti > 0)
+    is_se = "SE" in ss and "GR" not in ss
+    is_gr = "GR" in ss
+    is_epi = (
+        "EP" in ss or "epi" in h.sequence_name.lower() or h.sequence_name.lower().startswith("*ep")
+    )
+    dynamic = h.temporal_positions > 5 or (h.positions > 0 and h.instances >= 5 * h.positions)
+
+    def add(points_to: str, fields: str, rule: str) -> None:
+        label.evidence.append(Evidence("weighting", points_to, fields, rule))
+
+    # Diffusion: any b-value above 50 s/mm2, or a Siemens diffusion sequence name.
+    big_b = [b for b in h.b_values if b > 50]
+    if big_b or re.match(r"^\*?(ep|re)_b\d", h.sequence_name.lower()):
+        label.weighting = "DWI"
+        b_txt = ", ".join(f"{b:g}" for b in sorted(h.b_values)) or "—"
+        add(
+            "DWI",
+            f"{h.b_value_tag or 'SequenceName'}: b = {b_txt}; "
+            f"SequenceName={h.sequence_name or '—'}",
+            "diffusion b-values present",
+        )
+        return
+
+    # Dynamic EPI without b-values: DSC perfusion (or BOLD fMRI).
+    if is_epi and dynamic and not h.b_values:
+        label.weighting = "other"
+        label.weighting_detail = "dynamic T2*-weighted EPI (DSC perfusion or BOLD)"
+        add(
+            "other",
+            f"ScanningSequence={_seq_str(h)}; {h.instances} images over {h.positions} positions"
+            f" (NumberOfTemporalPositions={h.temporal_positions or '—'}); TE={_fmt(te, 'ms')}",
+            "repeated EPI volumes without diffusion weighting",
+        )
+        return
+
+    if is_ir and ti is not None and ti > 0:
+        f = (
+            f"ScanningSequence={_seq_str(h)}; TI={_fmt(ti, 'ms')}; "
+            f"TE={_fmt(te, 'ms')}; TR={_fmt(tr, 'ms')}"
+        )
+        if ti >= _FLAIR_TI_MS:
+            if te is not None and (te >= 60 or is_se):
+                label.weighting = "FLAIR"
+                add(
+                    "FLAIR",
+                    f,
+                    f"inversion recovery, TI >= {_FLAIR_TI_MS:g} ms nulls fluid, long TE",
+                )
+            else:
+                label.weighting = "unknown"
+                add("unknown", f, "long-TI inversion recovery with short TE fits no standard class")
+            return
+        if ti <= _STIR_TI_MS:
+            label.weighting = "other"
+            label.weighting_detail = "STIR"
+            add("other", f, f"inversion recovery, TI <= {_STIR_TI_MS:g} ms nulls fat (STIR)")
+            return
+        if te is not None and te < 40:
+            label.weighting = "T1w"
+            add(
+                "T1w",
+                f,
+                "inversion-prepared, intermediate TI, short TE (MPRAGE / IR-SPGR / T1-FLAIR type)",
+            )
+            return
+        label.weighting = "unknown"
+        add(
+            "unknown",
+            f,
+            "inversion recovery with intermediate TI and long TE fits no standard class",
+        )
+        return
+
+    if te is None or te <= 0:
+        label.weighting = "unknown"
+        add("unknown", f"EchoTime={_fmt(te, 'ms')}", "no echo time: physics rules cannot run")
+        return
+
+    if is_se or (_is_variable_flip(h) and not is_gr):
+        f = f"ScanningSequence={_seq_str(h)}; TE={_fmt(te, 'ms')}; TR={_fmt(tr, 'ms')}"
+        if is_epi:  # SE-EPI without b-values: b0-only DWI, SE perfusion, ...
+            label.weighting = "unknown"
+            add("unknown", f, "spin-echo EPI without diffusion b-values")
+            return
+        if te >= _T2_TE_MS:
+            label.weighting = "T2w"
+            add("T2w", f, f"spin echo, TE >= {_T2_TE_MS:g} ms (dcm2niix MRWeightingGuess)")
+        elif tr is not None and tr <= _T1_TR_MS:
+            label.weighting = "T1w"
+            add(
+                "T1w", f, f"spin echo, short TE, TR <= {_T1_TR_MS:g} ms (dcm2niix MRWeightingGuess)"
+            )
+        elif tr is not None:
+            label.weighting = "PD"
+            add("PD", f, "spin echo, short TE, long TR (dcm2niix MRWeightingGuess)")
+        else:
+            label.weighting = "unknown"
+            add("unknown", f, "spin echo with short TE but no TR")
+        return
+
+    if is_gr:
+        b0 = _field_strength(h)
+        f = (
+            f"ScanningSequence={_seq_str(h)}; TE={_fmt(te, 'ms')}; TR={_fmt(tr, 'ms')}; "
+            f"FlipAngle={_fmt(fa, 'deg')}; field={_fmt(b0, 'T')}{h.field_from}"
+        )
+        if tr is None or b0 is None or fa is None or fa <= 0 or tr <= 0:
+            label.weighting = "unknown"
+            add("unknown", f, "gradient echo without TR, flip angle or field strength")
+            return
+        t2star_ms = 50.0 / b0
+        if te >= 0.5 * t2star_ms:
+            sw = _swi_hint(h)
+            if sw:
+                label.weighting = "SWI"
+                add("SWI", f"{f}; {sw}", "long-TE gradient echo marked as susceptibility-weighted")
+            else:
+                label.weighting = "other"
+                label.weighting_detail = "T2*w"
+                add(
+                    "other",
+                    f,
+                    f"gradient echo, TE >= 0.5 x T2* ({0.5 * t2star_ms:.1f} ms at {b0:g} T)",
+                )
+            return
+        t1_s = 0.8 * b0**0.38
+        ernst = math.degrees(math.acos(math.exp(-(tr / 1000.0) / t1_s)))
+        if fa >= 1.3 * ernst:
+            label.weighting = "T1w"
+            add(
+                "T1w",
+                f,
+                f"gradient echo, flip >= 1.3 x Ernst angle ({ernst:.1f} deg) "
+                "(dcm2niix MRWeightingGuess)",
+            )
+        else:
+            label.weighting = "PD"
+            add(
+                "PD",
+                f,
+                f"gradient echo, flip < 1.3 x Ernst angle ({ernst:.1f} deg) "
+                "(dcm2niix MRWeightingGuess)",
+            )
+        return
+
+    label.weighting = "unknown"
+    add("unknown", f"ScanningSequence={_seq_str(h)}", "sequence type not recognised")
+
+
+def _swi_hint(h: SeriesHeader) -> str:
+    it = _all_image_type_tokens(h)
+    if it & {"SWI", "MNIP"}:
+        return f"ImageType contains {'/'.join(sorted(it & {'SWI', 'MNIP'}))}"
+    if "swi" in h.sequence_name.lower():
+        return f"SequenceName={h.sequence_name}"
+    return ""
+
+
+_AC_MAP: dict[str, tuple[Weighting, str | None]] = {
+    "T1": ("T1w", None),
+    "T2": ("T2w", None),
+    "PROTON_DENSITY": ("PD", None),
+    "FLUID_ATTENUATED": ("FLAIR", None),
+    "DIFFUSION": ("DWI", None),
+    "T2_STAR": ("other", "T2*w"),
+    "STIR": ("other", "STIR"),
+    "PERFUSION": ("other", "perfusion"),
+    "FLOW_ENCODED": ("other", "angiography / flow"),
+    "TOF": ("other", "angiography (TOF)"),
+}
+
+
+def _derived_and_maps(h: SeriesHeader, label: SeriesLabel) -> bool:
+    """Set derived flag; return True when ImageType alone decides the weighting."""
+    it = _all_image_type_tokens(h)
+    reasons: list[str] = []
+    if "DERIVED" in it:
+        reasons.append("DERIVED")
+    for tok in (
+        "ADC",
+        "EADC",
+        "TRACEW",
+        "TRACE",
+        "FA",
+        "SUB",
+        "SUBTRACTION",
+        "SUBTRACT",
+        "MIP",
+        "MNIP",
+        "MPR",
+        "PROJECTION IMAGE",
+        "REFORMATTED",
+        "LOCALIZER",
+        "MOCO",
+        "SECONDARY",
+    ):
+        if tok in it:
+            reasons.append(tok)
+    loc = description_weighting(h.description or h.protocol)
+    is_localizer = "LOCALIZER" in it or (loc is not None and loc[1] == "localizer")
+    if is_localizer and "LOCALIZER" not in reasons:
+        reasons.append("localizer (description)")
+    it_txt = "\\".join(h.image_types[0]) if h.image_types else "—"
+    if reasons:
+        label.derived = True
+        label.evidence.append(
+            Evidence(
+                "derived",
+                "derived",
+                f"ImageType={it_txt}; SeriesDescription={h.description or '—'}",
+                "not an original acquisition: " + ", ".join(reasons),
+            )
+        )
+
+    def decide(w: Weighting, detail: str | None, rule: str) -> bool:
+        label.weighting = w
+        label.weighting_detail = detail
+        label.evidence.append(
+            Evidence(
+                "weighting", w if detail is None else f"{w} ({detail})", f"ImageType={it_txt}", rule
+            )
+        )
+        return True
+
+    if is_localizer:
+        return decide("other", "localizer", "localizer / scout series")
+    if "ADC" in it:
+        return decide("ADC", None, "ImageType marks an ADC map")
+    if "EADC" in it:
+        return decide("other", "exponential ADC map", "ImageType marks an eADC map")
+    if "FA" in it or "TENSOR" in it:
+        return decide("other", "diffusion tensor map", "ImageType marks an FA/tensor map")
+    if it & {"TRACEW", "TRACE"}:
+        return decide("DWI", None, "ImageType marks a diffusion trace image")
+    if it & {"SWI", "MNIP"}:
+        return decide("SWI", None, "ImageType marks SWI / minimum-intensity projection")
+    if it & {"TTP", "RCBV", "RCBF", "CBF", "CBV", "MTT", "RELCBF", "RELCBV", "TMAX"}:
+        return decide("other", "perfusion map", "ImageType marks a perfusion parameter map")
+    return False
+
+
+def _weighting(h: SeriesHeader, label: SeriesLabel) -> None:
+    if not _derived_and_maps(h, label):
+        ac = h.acquisition_contrast.upper().strip()
+        if ac in _AC_MAP:
+            w, detail = _AC_MAP[ac]
+            label.weighting, label.weighting_detail = w, detail
+            label.evidence.append(
+                Evidence(
+                    "weighting",
+                    w,
+                    f"AcquisitionContrast={ac}",
+                    "standard (0008,9209) value, trusted first as in dcm2niix",
+                )
+            )
+        else:
+            _physics_weighting(h, label)
+    if label.weighting == "T1w" and (
+        any(k in h.sequence_name.lower() for k in ("tof", "fl3d1r_t"))
+        or "tof" in _tokens(h.description)
+    ):
+        label.weighting, label.weighting_detail = "other", "angiography (TOF)"
+        label.evidence.append(
+            Evidence(
+                "weighting",
+                "other (angiography)",
+                f"SequenceName={h.sequence_name or '—'}; SeriesDescription={h.description}",
+                "time-of-flight angiography: T1-weighted GRE, but not a structural T1",
+            )
+        )
+
+    # Free text: fallback when physics gives nothing, and a cross-check otherwise.
+    text = " ".join(x for x in (h.description, h.protocol) if x)
+    desc = description_weighting(text) if text else None
+    if desc is None:
+        if label.weighting == "unknown":
+            label.review_reasons.append(
+                "weighting unknown: acquisition tags and description say nothing usable"
+            )
+        return
+    dw, ddetail = desc
+    src = f"SeriesDescription/ProtocolName='{text}'"
+    if label.weighting == "unknown":
+        label.weighting = dw  # type: ignore[assignment]
+        label.weighting_detail = ddetail or None
+        label.evidence.append(
+            Evidence("weighting", dw, src, "description keywords only (acquisition tags undecided)")
+        )
+        label.review_reasons.append("weighting read from the free-text description only")
+        return
+    same = (
+        dw == label.weighting
+        or (label.weighting == "other" and dw == "other")
+        or (label.weighting == "SWI" and dw == "other" and ddetail == "T2*w")
+    )
+    if label.weighting == "other" and label.weighting_detail == "T2*w" and dw == "SWI":
+        label.weighting, label.weighting_detail = "SWI", None
+        label.evidence.append(
+            Evidence("weighting", "SWI", src, "T2*-weighted GRE described as SWI")
+        )
+        return
+    if label.weighting == "DWI" and dw in ("ADC", "DWI"):
+        same = True
+    if same:
+        label.evidence.append(Evidence("weighting", dw, src, "description agrees"))
+    else:
+        label.evidence.append(
+            Evidence("weighting", dw, src, "description disagrees with the acquisition tags")
+        )
+        label.review_reasons.append(
+            f"acquisition tags say {label.weighting}, description suggests {dw}"
+            + (f" ({ddetail})" if ddetail else "")
+        )
+
+
+# ----------------------------------------------------------------------------- contrast
+
+
+def _contrast(h: SeriesHeader, label: SeriesLabel) -> list[str]:
+    """Positive-only contrast evidence. Returns 'pre' tokens seen (for the study pass)."""
+    tag_hits: list[str] = []
+    none_like: list[str] = []
+    for kw, val in h.contrast_tags.items():
+        v = val.strip()
+        if v.upper() in _NONE_LIKE:
+            if v:
+                none_like.append(f"{kw}='{v}'")
+            continue
+        tag_hits.append(f"{kw}='{v}'")
+    if tag_hits:
+        label.contrast = "yes"
+        label.evidence.append(
+            Evidence("contrast", "yes", "; ".join(tag_hits), "contrast/bolus attribute filled in")
+        )
+    if none_like:
+        label.evidence.append(
+            Evidence(
+                "contrast",
+                "unknown",
+                "; ".join(none_like),
+                "placeholder value; scanners and anonymisers write it by default, "
+                "so it does not prove 'no'",
+            )
+        )
+    text = " ".join(x for x in (h.description, h.protocol) if x)
+    post, pre = description_contrast(text) if text else ([], [])
+    if post:
+        label.contrast = "yes"
+        label.evidence.append(
+            Evidence(
+                "contrast",
+                "yes",
+                f"SeriesDescription/ProtocolName='{text}'",
+                f"post-contrast keyword(s): {', '.join(post)}",
+            )
+        )
+    if pre:
+        label.evidence.append(
+            Evidence(
+                "contrast",
+                "pre (hint)",
+                f"SeriesDescription/ProtocolName='{text}'",
+                f"pre-contrast keyword(s): {', '.join(pre)}; recorded, not used as 'no'",
+            )
+        )
+        if label.contrast == "yes":
+            label.review_reasons.append(
+                "contrast evidence conflicts: 'yes' evidence but description says pre"
+            )
+    return pre
+
+
+def label_series(h: SeriesHeader) -> SeriesLabel:
+    """Weighting, contrast and derived flag for one series (study context comes later)."""
+    label = SeriesLabel()
+    _weighting(h, label)
+    _contrast(h, label)
+    return label
+
+
+def protocol_signature(h: SeriesHeader) -> tuple[Any, ...]:
+    """Acquisition parameters that a repeated (pre/post) protocol keeps identical."""
+
+    def r(v: float | None) -> float | None:
+        return None if v is None else round(v, 2)
+
+    return (
+        h.sequence_name,
+        tuple(h.scanning_sequence),
+        h.acquisition_type,
+        r(h.tr_ms),
+        r(h.te_ms),
+        r(h.ti_ms),
+        r(h.flip_deg),
+    )
+
+
+def finish(label: SeriesLabel) -> None:
+    """Review rules that need the final weighting and contrast."""
+    if label.weighting == "T1w" and label.contrast == "unknown":
+        label.review_reasons.append(
+            "T1w with no contrast evidence in the header: pre- or post-contrast is not known"
+        )

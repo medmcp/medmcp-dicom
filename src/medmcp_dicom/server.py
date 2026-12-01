@@ -8,6 +8,7 @@ from medmcp_dicom import __version__
 from medmcp_dicom.effects import tool_effect
 from medmcp_dicom.tools.analyze import convert_to_nifti
 from medmcp_dicom.tools.bids import build_bids_dataset
+from medmcp_dicom.tools.classify_series import classify_series
 from medmcp_dicom.tools.convert import convert_dcm_to_nifti
 from medmcp_dicom.tools.explore_bids import explore_bids
 from medmcp_dicom.tools.explore_dicom import explore_dicom
@@ -20,6 +21,7 @@ mcp = FastMCP("medmcp-dicom")
 mcp._mcp_server.version = __version__  # pyright: ignore[reportPrivateUsage]
 
 mcp.add_tool(explore_dicom, **tool_effect("read_only"))
+mcp.add_tool(classify_series, **tool_effect("read_only"))
 mcp.add_tool(explore_bids, **tool_effect("read_only"))
 mcp.add_tool(convert_dcm_to_nifti, **tool_effect("writes_new"))
 mcp.add_tool(build_bids_dataset, **tool_effect("destructive"))
