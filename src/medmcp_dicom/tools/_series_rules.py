@@ -32,6 +32,10 @@ _T2_TE_MS = 45.0  # spin echo: TE >= 45 ms is T2-weighted
 _T1_TR_MS = 1000.0  # spin echo: short TE and TR <= 1 s is T1-weighted
 _FLAIR_TI_MS = 1400.0  # inversion recovery: TI above this nulls fluid (FLAIR)
 _STIR_TI_MS = 300.0  # inversion recovery: TI below this nulls fat (STIR)
+_MIN_INVERSION_TI_MS = 50.0  # GRE "TI" below this is a fat-sat/prep delay, not an inversion
+_SPOILED_GRE_TR_MS = 50.0  # 3D spoiled GRE (VIBE/SPGR/FLASH) range for the borderline rule
+_BSSFP_NAMES = ("ci3d", "tfi", "trufi", "fiesta", "ssfp", "bffe")
+_BSSFP_WORDS = ("ciss", "fiesta", "truefisp", "trufi", "bffe", "b-ffe", "b_ffe", "bssfp")
 
 _NONE_LIKE = frozenset({"", "NONE", "NO", "N/A", "NA", "-", "0", "NIL", "NOT USED", "NO CONTRAST"})
 
@@ -93,6 +97,10 @@ class SeriesLabel:
     derived: bool = False
     review_reasons: list[str] = field(default_factory=lambda: [])
     evidence: list[Evidence] = field(default_factory=lambda: [])
+    # Internal: the description says "pre" (the study pass must not call it post-contrast),
+    # and the GRE flip angle sat in the grey zone between PD and T1 (description may decide).
+    pre_hint: bool = False
+    borderline_gre: bool = False
 
     @property
     def needs_review(self) -> bool:
@@ -126,9 +134,10 @@ def description_weighting(text: str) -> tuple[str, str] | None:
         or "scout" in t
     ):
         return "other", "localizer"
-    if "t1" in t and "flair" in t:
+    dark_fluid = "dark-fluid" in t or "dark_fluid" in t or "darkfluid" in t or "dark fluid" in t
+    if "t1" in t and ("flair" in t or dark_fluid):
         return "T1w", "T1 FLAIR"
-    if "flair" in t or "tirm" in t:
+    if "flair" in t or "tirm" in t or dark_fluid:
         return "FLAIR", ""
     if "adc" in tok or "apparent" in t:
         return "ADC", ""
@@ -166,9 +175,19 @@ _PRE_TOKENS = frozenset(
 )
 
 
+_NEGATED_AGENT = (
+    r"\b(?:pre|w/o|without|non|ohne|no)[\s_\-]*"
+    r"(?:contrast|kontrast|gad\w*|gd|km|c|ce|mdc)(?![a-z0-9])"
+)
+
+
 def description_contrast(text: str) -> tuple[list[str], list[str]]:
     """Tokens in free text that suggest post-contrast / pre-contrast."""
     low = text.lower()
+    # "pre gad", "pre-contrast", "w/o contrast", "non contrast", "ohne KM": the agent word is
+    # negated, so it must not count as a post-contrast keyword.
+    negated = re.findall(_NEGATED_AGENT, low)
+    low = re.sub(_NEGATED_AGENT, " ", low)
     tok = _tokens(low)
     post = sorted(tok & {p.lower() for p in _POST_TOKENS})
     # glued forms: "+gd", "post_gad", "t1+c", "postkm"
@@ -180,7 +199,7 @@ def description_contrast(text: str) -> tuple[list[str], list[str]]:
     ):
         if re.search(pat, low) and name.lower() not in post:
             post.append(name)
-    pre = sorted(tok & _PRE_TOKENS)
+    pre = sorted((tok & _PRE_TOKENS) | ({"pre"} if negated else set()))
     return post, pre
 
 
@@ -209,9 +228,14 @@ def _physics_weighting(h: SeriesHeader, label: SeriesLabel) -> None:
     """Fill label.weighting from acquisition physics (dcm2niix-style rules)."""
     ss = {s.upper() for s in h.scanning_sequence}
     te, tr, ti, fa = h.te_ms, h.tr_ms, h.ti_ms, h.flip_deg
-    is_ir = "IR" in ss or (ti is not None and ti > 0)
     is_se = "SE" in ss and "GR" not in ss
     is_gr = "GR" in ss
+    is_ir = "IR" in ss or (ti is not None and ti > 0)
+    if is_ir and is_gr and ti is not None and 0 < ti < _MIN_INVERSION_TI_MS:
+        # GE/Siemens store the fat-saturation / preparation delay of spoiled GRE (SPGR, DCE,
+        # VIBE) as a few-ms TI; no inversion nulls tissue that early, so it is not STIR.
+        is_ir = False
+        ti = None
     is_epi = (
         "EP" in ss or "epi" in h.sequence_name.lower() or h.sequence_name.lower().startswith("*ep")
     )
@@ -251,12 +275,21 @@ def _physics_weighting(h: SeriesHeader, label: SeriesLabel) -> None:
             f"TE={_fmt(te, 'ms')}; TR={_fmt(tr, 'ms')}"
         )
         if ti >= _FLAIR_TI_MS:
-            if te is not None and (te >= 60 or is_se):
+            if te is not None and te >= 40:
                 label.weighting = "FLAIR"
                 add(
                     "FLAIR",
                     f,
                     f"inversion recovery, TI >= {_FLAIR_TI_MS:g} ms nulls fluid, long TE",
+                )
+            elif te is not None and is_se:
+                label.weighting = "T1w"
+                label.weighting_detail = "T1 FLAIR"
+                add(
+                    "T1w",
+                    f,
+                    f"inversion recovery, TI >= {_FLAIR_TI_MS:g} ms nulls fluid, short TE "
+                    "(T1-weighted dark-fluid)",
                 )
             else:
                 label.weighting = "unknown"
@@ -280,6 +313,19 @@ def _physics_weighting(h: SeriesHeader, label: SeriesLabel) -> None:
             "unknown",
             f,
             "inversion recovery with intermediate TI and long TE fits no standard class",
+        )
+        return
+
+    bssfp = _bssfp_hint(h)
+    if bssfp:
+        label.weighting = "T2w"
+        label.weighting_detail = "bSSFP (CISS / FIESTA / TrueFISP / bFFE)"
+        add(
+            "T2w (bSSFP)",
+            f"ScanningSequence={_seq_str(h)}; TE={_fmt(te, 'ms')}; TR={_fmt(tr, 'ms')}; "
+            f"FlipAngle={_fmt(fa, 'deg')}; {bssfp}",
+            "balanced steady-state free precession: T2/T1 contrast, read as T2-weighted "
+            "(not a structural T1 despite short TR/TE)",
         )
         return
 
@@ -347,16 +393,47 @@ def _physics_weighting(h: SeriesHeader, label: SeriesLabel) -> None:
             )
         else:
             label.weighting = "PD"
+            label.borderline_gre = tr < _SPOILED_GRE_TR_MS and fa >= 0.8 * ernst
             add(
                 "PD",
                 f,
                 f"gradient echo, flip < 1.3 x Ernst angle ({ernst:.1f} deg) "
-                "(dcm2niix MRWeightingGuess)",
+                "(dcm2niix MRWeightingGuess)"
+                + (
+                    "; flip close to the Ernst angle, borderline T1/PD"
+                    if label.borderline_gre
+                    else ""
+                ),
             )
         return
 
     label.weighting = "unknown"
     add("unknown", f"ScanningSequence={_seq_str(h)}", "sequence type not recognised")
+
+
+def _bssfp_hint(h: SeriesHeader) -> str:
+    """Why the series is balanced SSFP (CISS/FIESTA/TrueFISP/bFFE), or '' if it is not."""
+    name = h.sequence_name.lower()
+    if any(k in name for k in _BSSFP_NAMES):
+        return f"SequenceName={h.sequence_name}"
+    text = f"{h.description} {h.protocol}".lower()
+    hits = [w for w in _BSSFP_WORDS if w in text]
+    if "drive" in _tokens(text):
+        hits.append("drive")
+    if hits:
+        return f"SeriesDescription/ProtocolName contains {', '.join(hits)}"
+    te, tr, fa = h.te_ms, h.tr_ms, h.flip_deg
+    if (
+        "GR" in h.scanning_sequence
+        and te is not None
+        and tr is not None
+        and fa is not None
+        and 0 < tr < 15
+        and fa >= 40
+        and 0.35 <= te / tr <= 0.65
+    ):
+        return f"TE/TR={te / tr:.2f} with flip {fa:g} deg (balanced: TE about TR/2, high flip)"
+    return ""
 
 
 def _swi_hint(h: SeriesHeader) -> str:
@@ -408,6 +485,13 @@ def _derived_and_maps(h: SeriesHeader, label: SeriesLabel) -> bool:
     ):
         if tok in it:
             reasons.append(tok)
+    desc_tok = _tokens(h.description)
+    for tok, name in (
+        ("mip", "MIP"), ("mnip", "MNIP"), ("sub", "SUB"), ("subtraction", "SUBTRACTION"),
+        ("mpr", "MPR"), ("reformat", "REFORMATTED"),
+    ):  # fmt: skip
+        if tok in desc_tok and name not in reasons:
+            reasons.append(f"{name} (description)")
     loc = description_weighting(h.description or h.protocol)
     is_localizer = "LOCALIZER" in it or (loc is not None and loc[1] == "localizer")
     if is_localizer and "LOCALIZER" not in reasons:
@@ -511,7 +595,25 @@ def _weighting(h: SeriesHeader, label: SeriesLabel) -> None:
             Evidence("weighting", "SWI", src, "T2*-weighted GRE described as SWI")
         )
         return
-    if label.weighting == "DWI" and dw in ("ADC", "DWI"):
+    if label.weighting == "DWI" and dw == "ADC":
+        # Scanners copy the source b-values into the ADC map; ImageType is often stripped.
+        label.weighting, label.weighting_detail, label.derived = "ADC", None, True
+        label.evidence.append(
+            Evidence("weighting", "ADC", src, "description names an ADC map of a diffusion series")
+        )
+        return
+    if label.weighting == "PD" and label.borderline_gre and dw == "T1w":
+        label.weighting = "T1w"
+        label.evidence.append(
+            Evidence(
+                "weighting",
+                "T1w",
+                src,
+                "flip angle near the Ernst angle leaves T1/PD open; the description decides",
+            )
+        )
+        return
+    if label.weighting == "DWI" and dw == "DWI":
         same = True
     if same:
         label.evidence.append(Evidence("weighting", dw, src, "description agrees"))
@@ -567,6 +669,7 @@ def _contrast(h: SeriesHeader, label: SeriesLabel) -> list[str]:
             )
         )
     if pre:
+        label.pre_hint = True
         label.evidence.append(
             Evidence(
                 "contrast",
