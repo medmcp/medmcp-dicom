@@ -252,7 +252,7 @@ def _study_pass(members: list[tuple[_Acc, SeriesHeader, SeriesLabel]]) -> None:
     by_sig: dict[tuple[Any, ...], list[tuple[_Acc, SeriesHeader, SeriesLabel]]] = {}
     for m in members:
         acc, h, lab = m
-        if lab.weighting == "T1w" and "LOCALIZER" not in {t for it in acc.image_types for t in it}:
+        if lab.weighting == "T1w" and not lab.derived:
             by_sig.setdefault(protocol_signature(h), []).append(m)
     for group in by_sig.values():
         if len(group) < 2:
@@ -260,6 +260,8 @@ def _study_pass(members: list[tuple[_Acc, SeriesHeader, SeriesLabel]]) -> None:
         group.sort(key=lambda m: _order_key(m[0]))
         first_acc = group[0][0]
         for acc, _h, lab in group[1:]:
+            if lab.pre_hint:  # the description itself says pre-contrast
+                continue
             lab.evidence.append(
                 Evidence(
                     "contrast",
@@ -275,7 +277,10 @@ def _study_pass(members: list[tuple[_Acc, SeriesHeader, SeriesLabel]]) -> None:
                     "contrast 'yes' rests only on a repeated protocol "
                     "(could also be a repeat for motion)"
                 )
-        later = ", ".join(a.series_number or "—" for a, _, _ in group[1:])
+        repeats = [a for a, _, lab in group[1:] if not lab.pre_hint]
+        if not repeats:
+            continue
+        later = ", ".join(a.series_number or "—" for a in repeats)
         lab0 = group[0][2]
         lab0.evidence.append(
             Evidence(

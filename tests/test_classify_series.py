@@ -359,3 +359,113 @@ def test_missing_directory_raises(tmp_path: Path) -> None:
     """A path that is not a directory is an error, not an empty result."""
     with pytest.raises(ValueError, match="not a directory"):
         classify_series(tmp_path / "nope")
+
+
+# --------------------------------------------------------------------------- real-data regressions
+
+
+@pytest.mark.parametrize(
+    ("header", "weighting", "detail"),
+    [
+        # GE FIESTA-C: GRE, TE ~ TR/2, flip 65 deg -> bSSFP, not T1w
+        (
+            _hdr(scanning_sequence=["GR"], te_ms=2.85, tr_ms=6.7, flip_deg=65, field_t=1.5),
+            "T2w",
+            "bSSFP (CISS / FIESTA / TrueFISP / bFFE)",
+        ),
+        # Siemens CISS exported as SE, recognised from the sequence name
+        (
+            _hdr(scanning_sequence=["SE"], te_ms=5.2, tr_ms=10.5, sequence_name="*ci3d1"),
+            "T2w",
+            "bSSFP (CISS / FIESTA / TrueFISP / bFFE)",
+        ),
+        # breast SPGR with a 7 ms fat-sat delay stored as TI: GRE T1, not STIR
+        (
+            _hdr(
+                scanning_sequence=["GR", "IR"],
+                te_ms=4.2,
+                tr_ms=6.7,
+                ti_ms=7,
+                flip_deg=20,
+                field_t=1.5,
+            ),
+            "T1w",
+            None,
+        ),
+        # T1 dark-fluid TSE: long TI, short TE
+        (
+            _hdr(scanning_sequence=["SE", "IR"], te_ms=9.4, tr_ms=3660, ti_ms=1500),
+            "T1w",
+            "T1 FLAIR",
+        ),
+        # fat-sat VIBE, flip near the Ernst angle: the description resolves T1 vs PD
+        (
+            _hdr(
+                scanning_sequence=["GR"],
+                te_ms=3.6,
+                tr_ms=10.1,
+                flip_deg=10,
+                field_t=1.5,
+                description="t1_vibe_fs_tra",
+            ),
+            "T1w",
+            None,
+        ),
+        # GE ADC map without ImageType ADC but with the source b-value copied
+        (
+            _hdr(
+                scanning_sequence=["EP"],
+                te_ms=80,
+                tr_ms=5000,
+                b_values=[1400],
+                description="Apparent Diffusion Coefficient",
+            ),
+            "ADC",
+            None,
+        ),
+    ],
+)
+def test_weighting_regressions(header: SeriesHeader, weighting: str, detail: str | None) -> None:
+    """Cases that open multi-site data mislabelled with the first rule set."""
+    label = label_series(header)
+    assert label.weighting == weighting
+    assert label.weighting_detail == detail
+
+
+def test_borderline_gre_without_description_stays_pd() -> None:
+    """Without a description, a near-Ernst flip keeps dcm2niix's PD call."""
+    label = label_series(
+        _hdr(scanning_sequence=["GR"], te_ms=3.6, tr_ms=10.1, flip_deg=10, field_t=1.5)
+    )
+    assert label.weighting == "PD"
+
+
+@pytest.mark.parametrize(
+    "text", ["SAG T1 LEFT PRE GAD", "T1 pre-contrast", "T1 w/o contrast", "T1 non contrast"]
+)
+def test_negated_agent_is_pre_not_post(text: str) -> None:
+    """'PRE GAD' and similar name the agent but mean before it."""
+    post, pre = description_contrast(text)
+    assert not post
+    assert pre
+
+
+def test_mip_in_description_is_derived() -> None:
+    """A MIP named only in the description is still not an original acquisition."""
+    label = label_series(
+        _hdr(scanning_sequence=["GR"], te_ms=1.5, tr_ms=4.2, flip_deg=12, description="POST MIP")
+    )
+    assert label.derived
+
+
+def test_repeated_protocol_respects_pre_description(tmp_path: Path) -> None:
+    """A later repeat whose description says PRE is not called post-contrast."""
+    _series(tmp_path, "a", series_number="3", tags={**T1_MPRAGE, "AcquisitionTime": "101000"})
+    _series(
+        tmp_path,
+        "b",
+        series_number="9",
+        tags={**T1_MPRAGE, "AcquisitionTime": "103000", "SeriesDescription": "AX T1 PRE"},
+    )
+    _first, later = _all_series(classify_series(tmp_path))
+    assert later["contrast"] == "unknown"
