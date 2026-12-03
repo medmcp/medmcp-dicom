@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
 ### Added
 
 - `classify_series`: labels each MRI series from its DICOM headers (weighting T1w/T2w/FLAIR/PD/DWI/ADC/SWI/other, contrast `yes` or `unknown`, derived, needs review) and lists the header fields behind each label; an empty contrast tag never reads as "no". Before, only the series description hinted at the sequence, and nothing at contrast.
