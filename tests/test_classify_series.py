@@ -542,8 +542,8 @@ def _echo_series(
             [GE_ORIG],
             [4.5, 9.8, 15.1, 20.4, 25.7, 31.0],
             GRE_3T,
-            "SWI",
-            "multi-echo",
+            "other",
+            "multi-echo GRE",
             False,
         ),
         (
@@ -584,7 +584,25 @@ def _echo_series(
             True,
         ),
         # Philips SWIp (4 echoes) and its minIP, which carries only the first, short TE
-        ("SWIp", [PHILIPS_M], [7.2, 13.4, 19.6, 25.8], GRE_3T, "SWI", "multi-echo", False),
+        (
+            "SWIp",
+            [PHILIPS_M],
+            [7.2, 13.4, 19.6, 25.8],
+            GRE_3T,
+            "other",
+            "multi-echo GRE, magnitude",
+            False,
+        ),
+        # ReproIn name of a Siemens QSM protocol (openneuro ds008825), phase of each echo
+        (
+            "swi-swi_acq-QSM",
+            [["ORIGINAL", "PRIMARY", "P", "DIS3D", "DIS2D", "PHASE"]],
+            [6.34, 12.6, 18.9, 25.2, 31.5],
+            {**GRE_3T, "SequenceName": "*fl3d5r", "RepetitionTime": 33},
+            "other",
+            "multi-echo GRE, phase",
+            False,
+        ),
         (
             "mIP_SWIp",
             [["DERIVED", "PRIMARY", "PROJECTION IMAGE", "M", "FFE"]],
@@ -703,6 +721,15 @@ def test_multi_echo_gre_is_not_a_repeated_t1_protocol(tmp_path: Path) -> None:
             "QSM map",
         ),
         (_hdr(description="sub 01 echo 1 part mag MEGRE"), "other", "multi-echo GRE, magnitude"),
+        # Sparse sidecar (EchoTime only), BIDS T2star suffix, six echo files (ds007418)
+        (
+            _hdr(
+                description="sub 01 ses 7t echo 1 part pha T2star",
+                echo_times=[10.2, 14.0, 18.0, 22.0, 26.0, 30.0],
+            ),
+            "other",
+            "multi-echo GRE, phase",
+        ),
         (_hdr(description="sub 01 echo 1 part phase MEGRE"), "other", "multi-echo GRE, phase"),
     ],
 )
@@ -710,3 +737,11 @@ def test_swi_qsm_header_rules(header: SeriesHeader, weighting: str, detail: str 
     """Sidecar-like and name-only headers reach the same labels."""
     lab = label_series(header)
     assert (lab.weighting, lab.weighting_detail) == (weighting, detail)
+
+
+def test_multi_echo_described_as_swi_is_flagged(tmp_path: Path) -> None:
+    """Separate echoes named SWI are GRE source images; the label says so and asks."""
+    _echo_series(tmp_path, "t2_swi_me", [SIEMENS_M], ME_TE, GRE_3T)
+    s = _one(tmp_path)
+    assert (s["weighting"], s["weighting_detail"]) == ("other", "multi-echo GRE, magnitude")
+    assert any("description says SWI" in r for r in s["review_reasons"])

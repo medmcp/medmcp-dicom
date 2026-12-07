@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `classify_series`: a gradient echo with 3 or more echo times is `other (multi-echo GRE)` with magnitude/phase, a QSM map (ImageType QSM, or a derived series or bare NIfTI named QSM/Chimap) is `other (QSM map)`, SWI phase and minIP series say so, Philips SWIp/minIP are SWI, and each series lists `echo_times_ms`. Before, multi-echo GRE and SWIp read as T1w or PD (a magnitude/phase pair even as a T1w pre/post-contrast repeat) and QSM maps as SWI, PD or unknown.
+- `classify_series`: a gradient echo with 3 or more echo times is `other (multi-echo GRE)` with magnitude/phase, a QSM map (ImageType QSM, or a derived series or bare NIfTI named QSM/Chimap) is `other (QSM map)`, SWI phase and minIP series say so, Philips SWIp/minIP are SWI, separate echoes named SWI stay multi-echo GRE and are flagged, sparse sidecars with a T2*/GRE name and 3+ echo files count as multi-echo GRE, and each series lists `echo_times_ms`. Before, multi-echo GRE and SWIp read as T1w or PD (a magnitude/phase pair even as a T1w pre/post-contrast repeat) and QSM maps as SWI, PD or unknown.
 
 ## [0.4.0] - 2026-12-09
 

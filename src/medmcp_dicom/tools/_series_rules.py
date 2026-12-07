@@ -724,6 +724,9 @@ def _description_check(
     if label.weighting == "unknown":
         label.weighting = dw  # type: ignore[assignment]
         label.weighting_detail = ddetail or None
+        if dw == "other" and ddetail == "T2*w" and n_echoes(h) >= _MIN_MULTI_ECHO:
+            # Sparse sidecars (EchoTime only): a T2*/GRE name with 3+ echo files.
+            label.weighting_detail = MULTI_ECHO_GRE
         label.evidence.append(
             Evidence("weighting", dw, src, "description keywords only (acquisition tags undecided)")
         )
@@ -734,13 +737,25 @@ def _description_check(
         or (label.weighting == "other" and dw == "other")
         or (label.weighting == "SWI" and dw == "other" and ddetail == "T2*w")
     )
-    if (
-        label.weighting == "other"
-        and label.weighting_detail in ("T2*w", MULTI_ECHO_GRE)
-        and dw == "SWI"
-    ):
-        label.weighting = "SWI"
-        label.weighting_detail = "multi-echo" if label.weighting_detail == MULTI_ECHO_GRE else None
+    if label.weighting == "other" and label.weighting_detail == MULTI_ECHO_GRE and dw == "SWI":
+        # Protocols named "swi" (ReproIn "swi-swi_acq-QSM", GE SWAN) that store every echo
+        # separately are the GRE source images; the SWI image is computed from them.
+        label.evidence.append(
+            Evidence(
+                "weighting",
+                f"other ({MULTI_ECHO_GRE})",
+                src,
+                "description says SWI, but the series holds separate echoes: multi-echo GRE "
+                "source images, not a computed SWI image",
+            )
+        )
+        label.review_reasons.append(
+            f"description says SWI, but the series holds {n_echoes(h)} separate echoes "
+            "(multi-echo GRE); confirm which series is the SWI image"
+        )
+        return
+    if label.weighting == "other" and label.weighting_detail == "T2*w" and dw == "SWI":
+        label.weighting, label.weighting_detail = "SWI", None
         label.evidence.append(
             Evidence("weighting", "SWI", src, "T2*-weighted GRE described as SWI")
         )
