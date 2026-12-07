@@ -176,6 +176,8 @@ class _Acc:
     b_values: set[float] = field(default_factory=lambda: set())
     b_tag: str = ""
     positions: set[tuple[float, ...]] = field(default_factory=lambda: set())
+    echo_times: set[float] = field(default_factory=lambda: set())
+    echo_numbers: set[int] = field(default_factory=lambda: set())
     first_time: str = ""
 
 
@@ -238,6 +240,12 @@ def _scan(root: Path) -> tuple[dict[str, _Acc], int]:
             if bvals:
                 acc.b_values.update(bvals)
                 acc.b_tag = acc.b_tag or btag
+            te = _float(ds.get("EchoTime"))
+            if te is not None and te > 0:
+                acc.echo_times.add(round(te, 3))
+            for n in _list(ds.get("EchoNumbers")):
+                if n.isdigit():
+                    acc.echo_numbers.add(int(n))
             pos = ds.get("ImagePositionPatient")
             if pos is not None:
                 acc.positions.add(tuple(round(float(p), 1) for p in pos))
@@ -299,6 +307,7 @@ def _series_out(acc: _Acc, h: SeriesHeader, lab: SeriesLabel, uid: str) -> dict[
         "series_number": acc.series_number,
         "series_description": h.description,
         "instances": acc.instances,
+        "echo_times_ms": h.echo_times,
         "weighting": lab.weighting,
         "weighting_detail": lab.weighting_detail,
         "contrast": lab.contrast,
@@ -328,7 +337,9 @@ def classify_series(
     Reads headers only (no pixel data). For each MR series it returns:
 
     - ``weighting``: T1w, T2w, FLAIR, PD, DWI, ADC, SWI, other (see ``weighting_detail``:
-      localizer, STIR, T2*w, perfusion, angiography, ...) or unknown. Read from
+      localizer, STIR, T2*w, multi-echo GRE, QSM map, perfusion, angiography, ...) or
+      unknown. SWI and multi-echo GRE details say ``phase`` / ``magnitude`` / ``minIP``
+      when ImageType tells. ``echo_times_ms`` lists the series' distinct echo times. Read from
       AcquisitionContrast, ScanningSequence, TR/TE/TI/flip angle, b-values and ImageType
       (dcm2niix's rules), with the description as cross-check or last resort.
     - ``contrast``: ``yes`` or ``unknown`` — never ``no``. An empty ContrastBolusAgent
@@ -368,6 +379,8 @@ def classify_series(
         h.b_value_tag = acc.b_tag
         h.instances = acc.instances
         h.positions = len(acc.positions)
+        h.echo_times = sorted(acc.echo_times)
+        h.echo_numbers = sorted(acc.echo_numbers)
         labelled[uid] = (acc, h, label_series(h))
 
     studies: dict[str, list[tuple[_Acc, SeriesHeader, SeriesLabel]]] = {}

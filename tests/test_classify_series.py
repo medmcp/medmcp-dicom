@@ -469,3 +469,244 @@ def test_repeated_protocol_respects_pre_description(tmp_path: Path) -> None:
     )
     _first, later = _all_series(classify_series(tmp_path))
     assert later["contrast"] == "unknown"
+
+
+# ------------------------------------------------------------- SWI, multi-echo GRE, QSM
+
+GRE_3T: dict[str, Any] = {
+    "ScanningSequence": "GR",
+    "SequenceVariant": "SP",
+    "MRAcquisitionType": "3D",
+    "MagneticFieldStrength": 3,
+    "RepetitionTime": 35,
+    "FlipAngle": 15,
+}
+ME_TE: list[float | None] = [4.92, 9.84, 14.76, 19.68, 24.6, 29.52]
+SIEMENS_M = ["ORIGINAL", "PRIMARY", "M", "ND"]
+SIEMENS_P = ["ORIGINAL", "PRIMARY", "P", "ND"]
+PHILIPS_M = ["ORIGINAL", "PRIMARY", "M_FFE", "M", "FFE"]
+PHILIPS_P = ["ORIGINAL", "PRIMARY", "PHASE MAP", "P", "FFE"]
+GE_ORIG = ["ORIGINAL", "PRIMARY", "OTHER"]
+
+
+def _echo_series(
+    root: Path,
+    description: str,
+    image_types: list[list[str]],
+    echo_times: list[float | None],
+    tags: dict[str, Any],
+) -> None:
+    """One series with every (ImageType, echo) combination over two slice positions."""
+    uid = pydicom.uid.generate_uid()
+    folder = root / "s"
+    folder.mkdir(parents=True)
+    i = 0
+    for it in image_types:
+        for echo, te in enumerate(echo_times, start=1):
+            for pos in range(2):
+                i += 1
+                extra: dict[str, Any] = {"SeriesDescription": description, "ImageType": it}
+                if te is not None:
+                    extra["EchoTime"] = te
+                if len(echo_times) > 1:
+                    extra["EchoNumbers"] = echo
+                _write_mr(
+                    folder / f"{i:03d}.dcm",
+                    series_uid=uid,
+                    instance=i,
+                    position=float(pos),
+                    tags={**tags, **extra},
+                )
+
+
+@pytest.mark.parametrize(
+    ("description", "image_types", "echo_times", "tags", "weighting", "detail", "derived"),
+    [
+        # Siemens multi-echo GRE for QSM: magnitude and phase series
+        ("gre_qsm_6e", [SIEMENS_M], ME_TE, GRE_3T, "other", "multi-echo GRE, magnitude", False),
+        ("gre_qsm_6e", [SIEMENS_P], ME_TE, GRE_3T, "other", "multi-echo GRE, phase", False),
+        # Philips 3D mFFE, magnitude and phase in one series; named after its purpose
+        (
+            "3D_ME_FFE",
+            [PHILIPS_M, PHILIPS_P],
+            [3.1, 8.1, 13.1, 18.1, 23.1, 28.1],
+            {**GRE_3T, "RepetitionTime": 31, "FlipAngle": 17},
+            "other",
+            "multi-echo GRE, magnitude+phase",
+            False,
+        ),
+        ("QSM", [PHILIPS_M], ME_TE, GRE_3T, "other", "multi-echo GRE, magnitude", False),
+        # GE: SWAN is SWI; a plain multi-echo GRE stays multi-echo GRE
+        (
+            "Ax SWAN",
+            [GE_ORIG],
+            [4.5, 9.8, 15.1, 20.4, 25.7, 31.0],
+            GRE_3T,
+            "SWI",
+            "multi-echo",
+            False,
+        ),
+        (
+            "QSM 3D ME GRE",
+            [GE_ORIG],
+            ME_TE,
+            {**GRE_3T, "FlipAngle": 20},
+            "other",
+            "multi-echo GRE",
+            False,
+        ),
+        # Siemens SWI product series
+        (
+            "t2_swi3d_tra_Mag",
+            [[*SIEMENS_M, "NORM"]],
+            [20.0],
+            {**GRE_3T, "SequenceName": "*swi3d1r"},
+            "SWI",
+            None,
+            False,
+        ),
+        (
+            "t2_swi3d_tra_Pha",
+            [SIEMENS_P],
+            [20.0],
+            {**GRE_3T, "SequenceName": "*swi3d1r"},
+            "SWI",
+            "phase",
+            False,
+        ),
+        (
+            "t2_swi3d_tra_mIP_Images(SW)",
+            [["DERIVED", "PRIMARY", "MNIP", "ND", "NORM"]],
+            [20.0],
+            GRE_3T,
+            "SWI",
+            "minIP",
+            True,
+        ),
+        # Philips SWIp (4 echoes) and its minIP, which carries only the first, short TE
+        ("SWIp", [PHILIPS_M], [7.2, 13.4, 19.6, 25.8], GRE_3T, "SWI", "multi-echo", False),
+        (
+            "mIP_SWIp",
+            [["DERIVED", "PRIMARY", "PROJECTION IMAGE", "M", "FFE"]],
+            [7.2],
+            GRE_3T,
+            "SWI",
+            "minIP",
+            True,
+        ),
+        # QSM maps: scanner-made, and made outside the scanner (secondary capture)
+        (
+            "QSM_Images",
+            [["DERIVED", "PRIMARY", "QSM", "ND"]],
+            [20.0],
+            GRE_3T,
+            "other",
+            "QSM map",
+            True,
+        ),
+        ("QSM", [["DERIVED", "SECONDARY"]], [None], {}, "other", "QSM map", True),
+        (
+            "chimap MEDI",
+            [["DERIVED", "SECONDARY", "OTHER"]],
+            [4.92],
+            GRE_3T,
+            "other",
+            "QSM map",
+            True,
+        ),
+        # Unchanged: ME-MPRAGE stays T1w, a dual-echo SE pair is not multi-echo GRE
+        (
+            "T1_MEMPRAGE",
+            [SIEMENS_M],
+            [1.64, 3.5, 5.36, 7.22],
+            {
+                **GRE_3T,
+                "ScanningSequence": ["GR", "IR"],
+                "RepetitionTime": 2530,
+                "InversionTime": 1100,
+                "FlipAngle": 7,
+            },
+            "T1w",
+            None,
+            False,
+        ),
+        (
+            "PD_T2_tse",
+            [SIEMENS_M],
+            [12.0, 90.0],
+            {"ScanningSequence": "SE", "RepetitionTime": 3000, "MagneticFieldStrength": 3},
+            "PD",
+            None,
+            False,
+        ),
+    ],
+)
+def test_swi_multi_echo_and_qsm(
+    tmp_path: Path,
+    description: str,
+    image_types: list[list[str]],
+    echo_times: list[float | None],
+    tags: dict[str, Any],
+    weighting: str,
+    detail: str | None,
+    derived: bool,
+) -> None:
+    """Vendor-typical SWI / multi-echo GRE / QSM headers are not read as T1w, PD or unknown."""
+    _echo_series(tmp_path, description, image_types, echo_times, tags)
+    s = _one(tmp_path)
+    assert (s["weighting"], s["weighting_detail"], s["derived"]) == (weighting, detail, derived)
+    assert s["echo_times_ms"] == sorted(t for t in echo_times if t is not None)
+
+
+def test_multi_echo_gre_is_not_a_repeated_t1_protocol(tmp_path: Path) -> None:
+    """Two multi-echo GRE series (magnitude, phase) must not pair up as T1w pre/post."""
+    for name, it in (("mag", SIEMENS_M), ("pha", SIEMENS_P)):
+        _echo_series(tmp_path / name, "QSM", [it], ME_TE, {**GRE_3T, "FlipAngle": 20})
+    series = _all_series(classify_series(tmp_path))
+    assert all(s["contrast"] == "unknown" for s in series)
+    assert {s["weighting_detail"] for s in series} == {
+        "multi-echo GRE, magnitude",
+        "multi-echo GRE, phase",
+    }
+
+
+@pytest.mark.parametrize(
+    ("header", "weighting", "detail"),
+    [
+        # NIfTI of one echo (dcm2niix sidecar): EchoNumber 4 alone says multi-echo
+        (
+            _hdr(
+                scanning_sequence=["GR"],
+                te_ms=19.7,
+                tr_ms=35,
+                flip_deg=15,
+                field_t=3,
+                echo_numbers=[4],
+                image_types=[SIEMENS_M],
+            ),
+            "other",
+            "multi-echo GRE, magnitude",
+        ),
+        # QSM map without any header, file name only (BIDS Chimap)
+        (_hdr(description="sub 01 Chimap"), "other", "QSM map"),
+        # QSM map whose sidecar was copied from the first echo
+        (
+            _hdr(
+                description="qsm",
+                scanning_sequence=["GR"],
+                te_ms=4.9,
+                tr_ms=35,
+                flip_deg=15,
+                field_t=3,
+            ),
+            "other",
+            "QSM map",
+        ),
+        (_hdr(description="sub 01 echo 1 part mag MEGRE"), "other", "multi-echo GRE, magnitude"),
+        (_hdr(description="sub 01 echo 1 part phase MEGRE"), "other", "multi-echo GRE, phase"),
+    ],
+)
+def test_swi_qsm_header_rules(header: SeriesHeader, weighting: str, detail: str | None) -> None:
+    """Sidecar-like and name-only headers reach the same labels."""
+    lab = label_series(header)
+    assert (lab.weighting, lab.weighting_detail) == (weighting, detail)
