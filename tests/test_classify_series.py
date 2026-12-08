@@ -1,5 +1,7 @@
 """Tests for classify_series: MRI weighting/contrast labels from synthetic DICOM headers."""
 
+import csv
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -9,8 +11,13 @@ import pytest
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.sequence import Sequence
 
-from medmcp_dicom.tools._series_rules import SeriesHeader, description_contrast, label_series
-from medmcp_dicom.tools.classify_series import classify_series
+from medmcp_dicom.tools._series_rules import (
+    SeriesHeader,
+    description_contrast,
+    description_weighting,
+    label_series,
+)
+from medmcp_dicom.tools.classify_series import classify_series, classify_series_detail
 
 # --------------------------------------------------------------------------- helpers
 
@@ -75,7 +82,7 @@ def _all_series(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _one(root: Path) -> dict[str, Any]:
-    (series,) = _all_series(classify_series(root))
+    (series,) = _all_series(classify_series_detail(root))
     return series
 
 
@@ -257,7 +264,7 @@ def test_repeated_t1_protocol_marks_later_series(tmp_path: Path) -> None:
     """Same T1w protocol twice in one study, no other evidence: the later one is 'yes', flagged."""
     _series(tmp_path, "pre", series_number="3", tags={**T1_MPRAGE, "AcquisitionTime": "101000"})
     _series(tmp_path, "post", series_number="9", tags={**T1_MPRAGE, "AcquisitionTime": "103000"})
-    pre, post = _all_series(classify_series(tmp_path))
+    pre, post = _all_series(classify_series_detail(tmp_path))
     assert (pre["series_number"], post["series_number"]) == ("3", "9")
     assert pre["contrast"] == "unknown"
     assert any(e["points_to"] == "pre (hint)" for e in pre["evidence"])
@@ -293,7 +300,7 @@ def test_derived_flags(tmp_path: Path) -> None:
         series_number="2",
         tags={"ImageType": ["ORIGINAL", "PRIMARY", "LOCALIZER"], "SeriesDescription": "localizer"},
     )
-    by_num = {s["series_number"]: s for s in _all_series(classify_series(tmp_path))}
+    by_num = {s["series_number"]: s for s in _all_series(classify_series_detail(tmp_path))}
     assert by_num["1"]["weighting"] == "ADC"
     assert by_num["1"]["derived"] is True
     assert (by_num["2"]["weighting"], by_num["2"]["weighting_detail"]) == ("other", "localizer")
@@ -332,7 +339,7 @@ def test_enhanced_mr_contrast_usage(tmp_path: Path) -> None:
 def test_image_fields_reserved_and_phi_hidden(tmp_path: Path) -> None:
     """Image-based fields exist (null) for a later image check; patient IDs are pseudonymised."""
     _series(tmp_path, "s1", patient_id="REAL-ID", tags=T1_MPRAGE)
-    result = classify_series(tmp_path)
+    result = classify_series_detail(tmp_path)
     s = _all_series(result)[0]
     assert (s["image_weighting"], s["image_contrast"], s["agreement"]) == (None, None, None)
     assert result["patients"][0]["patient_id"] == "PATIENT_001"
@@ -467,7 +474,7 @@ def test_repeated_protocol_respects_pre_description(tmp_path: Path) -> None:
         series_number="9",
         tags={**T1_MPRAGE, "AcquisitionTime": "103000", "SeriesDescription": "AX T1 PRE"},
     )
-    _first, later = _all_series(classify_series(tmp_path))
+    _first, later = _all_series(classify_series_detail(tmp_path))
     assert later["contrast"] == "unknown"
 
 
@@ -680,7 +687,7 @@ def test_multi_echo_gre_is_not_a_repeated_t1_protocol(tmp_path: Path) -> None:
     """Two multi-echo GRE series (magnitude, phase) must not pair up as T1w pre/post."""
     for name, it in (("mag", SIEMENS_M), ("pha", SIEMENS_P)):
         _echo_series(tmp_path / name, "QSM", [it], ME_TE, {**GRE_3T, "FlipAngle": 20})
-    series = _all_series(classify_series(tmp_path))
+    series = _all_series(classify_series_detail(tmp_path))
     assert all(s["contrast"] == "unknown" for s in series)
     assert {s["weighting_detail"] for s in series} == {
         "multi-echo GRE, magnitude",
@@ -745,3 +752,106 @@ def test_multi_echo_described_as_swi_is_flagged(tmp_path: Path) -> None:
     s = _one(tmp_path)
     assert (s["weighting"], s["weighting_detail"]) == ("other", "multi-echo GRE, magnitude")
     assert any("description says SWI" in r for r in s["review_reasons"])
+
+
+# --------------------------------------------------------------------------- field maps
+
+
+def test_two_echo_field_map_is_not_t1(tmp_path: Path) -> None:
+    """A 2-echo gre_field_mapping reads as a field map, not as T1w.
+
+    Short TE and long TR pass the GRE rules as T1w; the protocol name decides, so there
+    is no review and no T1w contrast question.
+    """
+    tags = {**GRE_3T, "MRAcquisitionType": "2D", "RepetitionTime": 400, "FlipAngle": 60}
+    _echo_series(tmp_path, "gre_field_mapping", [SIEMENS_M], [5.19, 7.65], tags)
+    s = _one(tmp_path)
+    assert (s["weighting"], s["weighting_detail"]) == ("other", "field map")
+    assert s["needs_review"] is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["gre_field_mapping", "fmap_magnitude", "B0 map", "B0_map_phase", "FieldMap", "field map"],
+)
+def test_field_map_words(text: str) -> None:
+    """Common field-map protocol names read as a field map."""
+    assert description_weighting(text) == ("other", "field map")
+
+
+@pytest.mark.parametrize("text", ["ep2d_diff b0", "t1_mprage", "T2 map", "B0 DWI"])
+def test_not_field_map_words(text: str) -> None:
+    """A bare b0 (diffusion) or a relaxation map is not a field map."""
+    assert description_weighting(text) != ("other", "field map")
+
+
+# --------------------------------------------------------------------------- tool result
+
+
+def _t1_pair(root: Path, patient_id: str = "P1") -> None:
+    """One T1w series with no contrast evidence: needs review."""
+    _series(root, f"{patient_id}_t1", patient_id=patient_id, tags=T1_MPRAGE)
+
+
+def test_tool_result_lists_review_rows_and_writes_details(tmp_path: Path) -> None:
+    """needs_review_series is compact; every series with evidence is in the CSV."""
+    _t1_pair(tmp_path)
+    _series(
+        tmp_path,
+        "t2",
+        series_number="2",
+        tags={"ScanningSequence": "SE", "EchoTime": 100, "RepetitionTime": 4000},
+    )
+    result = classify_series(tmp_path)
+    (row,) = result["needs_review_series"]
+    assert set(row) == {
+        "patient_id",
+        "study_date",
+        "series_number",
+        "series_uid",
+        "series_description",
+        "weighting",
+        "contrast",
+        "reasons",
+    }
+    assert (row["weighting"], row["contrast"]) == ("T1w", "unknown")
+    assert all("evidence" not in s for s in _all_series(result))
+    details = Path(result["details_file"])
+    assert details == tmp_path / ".medmcp" / "classify_series.csv"
+    with details.open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 2
+    assert all(r["evidence"] for r in rows)
+    assert {r["needs_review"] for r in rows} == {"True", "False"}
+    # A second run does not read its own CSV as a DICOM file.
+    assert classify_series(tmp_path)["summary"]["skipped_files"] == 0
+
+
+def test_many_series_stay_out_of_the_result(tmp_path: Path) -> None:
+    """Above 60 series the per-series rows are only in the details file."""
+    for i in range(61):
+        _series(
+            tmp_path,
+            f"t2_{i}",
+            n=1,
+            series_number=str(i),
+            tags={"ScanningSequence": "SE", "EchoTime": 100, "RepetitionTime": 4000},
+        )
+    _t1_pair(tmp_path, "P2")
+    result = classify_series(tmp_path)
+    assert result["patients"] == []
+    assert result["summary"]["mr_series"] == 62
+    assert len(result["needs_review_series"]) == 1
+    assert "details_file" in result["_render"]
+
+
+def test_details_fall_back_to_temp_when_root_is_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only data folder still gets a details file (in the temp folder)."""
+    data = tmp_path / "data"
+    _t1_pair(data)
+    (data / ".medmcp").write_text("not a folder")  # mkdir fails like on a read-only mount
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    result = classify_series(data)
+    assert Path(result["details_file"]).parent == tmp_path / "tmp" / "medmcp-dicom"

@@ -43,6 +43,7 @@ _BSSFP_WORDS = ("ciss", "fiesta", "truefisp", "trufi", "bffe", "b-ffe", "b_ffe",
 _MIN_MULTI_ECHO = 3  # two echoes are a field map or a PD/T2 pair, not a multi-echo GRE
 MULTI_ECHO_GRE = "multi-echo GRE"
 QSM_MAP = "QSM map"
+FIELD_MAP = "field map"
 _QSM_IMAGE_TYPES = frozenset({"QSM", "CHI", "CHIMAP", "SUSCEPTIBILITY"})
 _PHASE_IMAGE_TYPES = frozenset({"P", "PHASE", "P_FFE", "PHASE MAP", "PHA"})
 _MAGNITUDE_IMAGE_TYPES = frozenset({"M", "M_FFE", "MAGNITUDE", "MAG"})
@@ -155,6 +156,8 @@ def description_weighting(text: str) -> tuple[str, str] | None:
         return "ADC", ""
     if tok & {"dwi", "diff", "dti", "trace", "diffusion"} or "diff" in t or "dwi" in t:
         return "DWI", ""
+    if _field_map_words(text):
+        return "other", FIELD_MAP
     if _qsm_words(text):
         return "other", QSM_MAP
     if tok & {"swi", "swan", "swip", "venobold"} or "swi" in t or "swan" in t:
@@ -187,6 +190,19 @@ def _qsm_words(text: str) -> bool:
     t = text.lower()
     tok = _tokens(text)
     return bool(tok & {"qsm", "chimap", "chi", "qsmap"}) or "susceptibility map" in t or "qsm" in t
+
+
+def _field_map_words(text: str) -> bool:
+    """Free text names a B0 field map (gre_field_mapping, fieldmap, fmap, B0 map)."""
+    t = text.lower()
+    tok = _tokens(text)
+    return (
+        bool(tok & {"fieldmap", "fieldmapping", "fmap", "b0map"})
+        or "field map" in t
+        or "field_map" in t
+        or "field-map" in t
+        or ("b0" in tok and bool(tok & {"map", "mapping"}))
+    )
 
 
 def _multi_echo_words(text: str) -> bool:
@@ -721,6 +737,26 @@ def _description_check(
                 )
             )
             return
+    if (
+        ddetail == FIELD_MAP
+        and label.weighting in ("T1w", "PD", "T2w", "other")
+        and label.weighting_detail in (None, "T2*w", MULTI_ECHO_GRE)
+    ):
+        # A field map's magnitude/phase images pass the single-echo rules as T1w or PD
+        # (short TE, long TR); the protocol name is what tells.
+        before = label.weighting + (
+            f" ({label.weighting_detail})" if label.weighting_detail else ""
+        )
+        label.weighting, label.weighting_detail = "other", FIELD_MAP
+        label.evidence.append(
+            Evidence(
+                "weighting",
+                f"other ({FIELD_MAP})",
+                src,
+                f"description names a B0 field map; the acquisition rules ({before}) do not apply",
+            )
+        )
+        return
     if label.weighting == "unknown":
         label.weighting = dw  # type: ignore[assignment]
         label.weighting_detail = ddetail or None

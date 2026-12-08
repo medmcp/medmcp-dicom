@@ -21,7 +21,8 @@ mcp = FastMCP("medmcp-dicom")
 mcp._mcp_server.version = __version__  # pyright: ignore[reportPrivateUsage]
 
 mcp.add_tool(explore_dicom, **tool_effect("read_only"))
-mcp.add_tool(classify_series, **tool_effect("read_only"))
+# Writes its per-series table to <root_dir>/.medmcp/classify_series.csv; reads the DICOM.
+mcp.add_tool(classify_series, **tool_effect("writes_new"))
 mcp.add_tool(explore_bids, **tool_effect("read_only"))
 mcp.add_tool(convert_dcm_to_nifti, **tool_effect("writes_new"))
 mcp.add_tool(build_bids_dataset, **tool_effect("destructive"))
