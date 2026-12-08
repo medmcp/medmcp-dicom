@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
 import pydicom
+
+from medmcp_dicom.tools._workspace import walk_data
 
 
 def _get(ds: pydicom.Dataset, tag: str, default: Any = None) -> Any:
@@ -92,7 +93,7 @@ def explore_dicom(
     patient_names: dict[str, Any] = {}
     skipped = 0
 
-    for dirpath, _, filenames in os.walk(root):
+    for dirpath, _, filenames in walk_data(root):
         for fname in filenames:
             fpath = Path(dirpath) / fname
             try:

@@ -11,12 +11,14 @@ import pytest
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.sequence import Sequence
 
+import medmcp_dicom.tools.classify_series as cs
 from medmcp_dicom.tools._series_rules import (
     SeriesHeader,
     description_contrast,
     description_weighting,
     label_series,
 )
+from medmcp_dicom.tools._workspace import detect_workspace_mount
 from medmcp_dicom.tools.classify_series import classify_series, classify_series_detail
 
 # --------------------------------------------------------------------------- helpers
@@ -811,10 +813,13 @@ def test_tool_result_lists_review_rows_and_writes_details(tmp_path: Path) -> Non
         "series_uid",
         "series_description",
         "weighting",
+        "weighting_detail",
         "contrast",
+        "echo_times_ms",
         "reasons",
     }
     assert (row["weighting"], row["contrast"]) == ("T1w", "unknown")
+    assert row["echo_times_ms"] == [2.98]
     assert all("evidence" not in s for s in _all_series(result))
     details = Path(result["details_file"])
     assert details == tmp_path / ".medmcp" / "classify_series.csv"
@@ -845,13 +850,60 @@ def test_many_series_stay_out_of_the_result(tmp_path: Path) -> None:
     assert "details_file" in result["_render"]
 
 
-def test_details_fall_back_to_temp_when_root_is_read_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A read-only data folder still gets a details file (in the temp folder)."""
+def _unwritable_root(tmp_path: Path) -> Path:
     data = tmp_path / "data"
     _t1_pair(data)
     (data / ".medmcp").write_text("not a folder")  # mkdir fails like on a read-only mount
+    return data
+
+
+def test_details_fall_back_to_the_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only data folder: the details go to <workspace>/.medmcp/dicom/."""
+    data = _unwritable_root(tmp_path)
+    monkeypatch.setenv("MEDMCP_WORKSPACE", str(tmp_path / "ws"))
+    result = classify_series(data)
+    details = Path(result["details_file"])
+    assert details.parent == tmp_path / "ws" / ".medmcp" / "dicom"
+    assert details.name.startswith("classify_series-") and details.is_file()
+
+
+def test_no_details_path_when_nothing_is_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a container without a usable workspace there is no dead /tmp path."""
+    data = _unwritable_root(tmp_path)
+    monkeypatch.delenv("MEDMCP_WORKSPACE", raising=False)
+    monkeypatch.setattr(cs, "workspace_root", lambda: None)
+    monkeypatch.setattr(cs, "in_container", lambda: True)
+    result = classify_series(data)
+    assert result["details_file"] is None
+    assert "No per-series file was written" in result["_render"]
+
+
+def test_development_install_uses_the_temp_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside a container and without a workspace, the temp folder is readable."""
+    data = _unwritable_root(tmp_path)
+    monkeypatch.setattr(cs, "workspace_root", lambda: None)
+    monkeypatch.setattr(cs, "in_container", lambda: False)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
     result = classify_series(data)
     assert Path(result["details_file"]).parent == tmp_path / "tmp" / "medmcp-dicom"
+
+
+def test_workspace_mount_from_mountinfo(tmp_path: Path) -> None:
+    """The single top-level non-system bind mount is the workspace."""
+    ws = tmp_path / "ws"
+    (ws / "ext").mkdir(parents=True)
+    info = tmp_path / "mountinfo"
+    info.write_text(
+        "1 0 0:1 / / rw - overlay overlay rw\n"
+        "2 1 0:2 / /proc rw - proc proc rw\n"
+        f"3 1 8:1 /x {ws} rw - ext4 /dev/sda1 rw\n"
+        f"4 3 8:2 /y {ws}/ext rw - ext4 /dev/sdb1 rw\n"
+        "5 1 8:1 /z /etc/hosts rw - ext4 /dev/sda1 rw\n"
+    )
+    assert detect_workspace_mount(info) == ws

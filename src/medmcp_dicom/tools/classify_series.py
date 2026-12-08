@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +21,7 @@ from medmcp_dicom.tools._series_rules import (
     label_series,
     protocol_signature,
 )
+from medmcp_dicom.tools._workspace import MEDMCP_DIR, in_container, walk_data, workspace_root
 
 _CONTRAST_KEYWORDS = (
     "ContrastBolusAgent",
@@ -204,8 +204,7 @@ def _series_number_key(a: _Acc) -> tuple[int, str]:
 def _scan(root: Path) -> tuple[dict[str, _Acc], int]:
     series: dict[str, _Acc] = {}
     skipped = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != ".medmcp"]  # index/details files, not DICOM
+    for dirpath, _, filenames in walk_data(root):
         for fname in sorted(filenames):
             try:
                 ds: Dataset = pydicom.dcmread(  # type: ignore[assignment]
@@ -454,8 +453,21 @@ def _evidence_text(evidence: list[dict[str, str]]) -> str:
     return " | ".join(f"{e['label']}={e['points_to']}: {e['from']} ({e['rule']})" for e in evidence)
 
 
+def _details_paths(root: Path) -> list[Path]:
+    """Where the details CSV may go, in order; each a place the agent can read."""
+    key = hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:8]
+    paths = [root / MEDMCP_DIR / _DETAILS_NAME]
+    workspace = workspace_root()
+    if workspace is not None:
+        paths.append(workspace / MEDMCP_DIR / "dicom" / f"classify_series-{key}.csv")
+    elif not in_container():
+        # Development install without a workspace: the temp folder is on the same machine.
+        paths.append(Path(tempfile.gettempdir()) / "medmcp-dicom" / f"classify_series-{key}.csv")
+    return paths
+
+
 def _write_details(root: Path, patients: list[dict[str, Any]]) -> Path | None:
-    """One CSV row per series, in ``<root>/.medmcp/`` (else the temp folder); None if neither."""
+    """One CSV row per series, at the first writable place; None when none is writable."""
     rows: list[dict[str, Any]] = []
     for p in patients:
         for st in p["studies"]:
@@ -470,11 +482,7 @@ def _write_details(root: Path, patients: list[dict[str, Any]]) -> Path | None:
                         "evidence": _evidence_text(s["evidence"]),
                     }
                 )
-    key = hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:8]
-    for path in (
-        root / ".medmcp" / _DETAILS_NAME,
-        Path(tempfile.gettempdir()) / "medmcp-dicom" / f"{root.name}_{key}_{_DETAILS_NAME}",
-    ):
+    for path in _details_paths(root):
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("w", newline="", encoding="utf-8") as fh:
@@ -514,10 +522,11 @@ def classify_series(
     - ``needs_review`` with ``review_reasons``.
 
     The result stays small: ``needs_review_series`` lists only the series to confirm
-    (patient, series number and UID, description, current label, reasons). Every series
-    with its evidence (the header fields behind each label) is in the CSV at
-    ``details_file`` (written to ``<root_dir>/.medmcp/classify_series.csv``). ``patients``
-    lists the series inline only for up to 60 series and without ``summary_only``.
+    (patient, series number and UID, description, weighting and detail, contrast, echo
+    times, reasons). Every series with its evidence (the header fields behind each label)
+    is in the CSV at ``details_file``: ``<root_dir>/.medmcp/classify_series.csv``, else
+    ``<workspace>/.medmcp/dicom/``; null when neither can be written. ``patients`` lists
+    the series inline only for up to 60 series and without ``summary_only``.
 
     Args:
         root_dir: Root directory to scan recursively.
@@ -543,9 +552,10 @@ def classify_series(
             "series_number": s["series_number"],
             "series_uid": s["series_uid"],
             "series_description": s["series_description"],
-            "weighting": s["weighting"]
-            + (f" ({s['weighting_detail']})" if s["weighting_detail"] else ""),
+            "weighting": s["weighting"],
+            "weighting_detail": s["weighting_detail"],
             "contrast": s["contrast"],
+            "echo_times_ms": s["echo_times_ms"],
             "reasons": s["review_reasons"],
         }
         for p in patients
@@ -593,13 +603,19 @@ def classify_series(
         "  'Contrast: yes', 'Needs review', 'Derived', 'Non-MR series skipped'.\n"
         + detail_rule
         + "• Needs review: one table from needs_review_series: Patient | # | Description | "
-        "Label | Contrast | Reason (all reasons, '; '-joined)"
+        "Label (weighting, plus weighting_detail in brackets) | Contrast | Reason (all reasons, "
+        "'; '-joined)"
         + (f"; then say '{more} more in details_file'" if more > 0 else "")
         + ". Omit the table when the list is empty.\n"
         "• Say once: contrast 'unknown' means the header holds no proof either way — "
         "it is NOT 'no contrast'. Pre/post status of a T1w series with 'unknown' contrast "
         "needs the images or the user.\n"
-        + (f"• Last line: 'Every series with its evidence: `{details}`'.\n" if details else "")
+        + (
+            f"• Last line: 'Every series with its evidence: `{details}`'.\n"
+            if details
+            else "• Last line: 'No per-series file was written: neither the data folder nor "
+            "the workspace could be written to.'\n"
+        )
         + "• Use '—' for missing values. Omit UIDs. "
         "Do not invent labels the result does not contain.\n"
         "NEXT ACTION: if any series needs review, ask the user to confirm or correct those "
