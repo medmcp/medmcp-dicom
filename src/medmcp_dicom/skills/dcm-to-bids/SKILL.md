@@ -47,7 +47,16 @@ Present the settings and the series to confirm together, with the actual values:
 > do not correct are reported with the labels above.
 > Reply **yes** to proceed, or correct a label or the dataset name.
 
-Leave out the "Labels to confirm" part when `needs_review_series` is empty.
+**Notes from an earlier index go into the same table.** When the folder was indexed
+before (medmcp-cohort `index_dataset` / `summarize_dataset` in this chat, or the
+folder's scan table quoted in the context) and a `tell_the_user` line flags series
+to ask about first (e.g. "`_T2_Ax 3D FIESTA` (+38 more): named T2, but a gradient
+echo; ask first"), add one row per flagged group to "Labels to confirm", with the
+note as the Reason and the count (`+38 more`). They are part of this one proposal,
+never a second question, and never dropped.
+
+Leave out the "Labels to confirm" part when `needs_review_series` is empty and no
+index note flags a series.
 **Do not call `build_bids_dataset` until the user replies "yes" (or equivalent explicit
 confirmation).** A different dataset name or a label correction counts as a reply:
 confirm once more with the update. A "yes" confirms the settings and accepts the
@@ -75,8 +84,9 @@ for later). Do **not** re-run the whole conversion just to fix suffix labels.
 ## Gotchas
 
 - **Call on the dataset root**, not a subdirectory — the tool scans recursively.
-- **No second question**: the needs-review series are part of the Step 3 proposal.
-  After "yes", convert; never stop to ask about them again.
+- **No second question**: the needs-review series and any "ask first" index notes
+  are part of the Step 3 proposal. After "yes", convert; never stop to ask about
+  them again.
 - **Non-MR data** (CT, PET only): `classify_series` labels MR series only; skip Step 2
   and leave the "Series" and "Labels to confirm" parts out of the proposal.
 - **dcm2niix required**: `dcm2niix` must be on the PATH.

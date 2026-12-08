@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `classify_series`: the result lists the series to confirm in `needs_review_series` (patient, series, description, weighting and detail, contrast, echo times, reasons) and writes every series with its evidence to `<root_dir>/.medmcp/classify_series.csv` (`details_file`; else `<workspace>/.medmcp/dicom/`, null when neither is writable); per-series rows stay inline only up to 60 series, without evidence, and the tool is declared `writes_new`. Before, the full per-series evidence came back inline (135 KB for 119 series), too large for the agent to read.
 - `dcm-to-bids` skill: `classify_series` runs before the proposal, so the conversion settings and the series to confirm get one "yes", and the conversion starts right after it. Before, the skill asked a second question about the needs-review series after the "yes" and no BIDS dataset was built.
+- `dcm-to-bids` skill: "ask first" notes from an earlier medmcp-cohort index (e.g. a series named T2 that is a gradient echo) join the "Labels to confirm" table of the same proposal. Before, the assistant passed over them and converted without asking.
 
 ### Fixed
 
