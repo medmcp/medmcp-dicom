@@ -1,5 +1,7 @@
 """Tests for classify_series: MRI weighting/contrast labels from synthetic DICOM headers."""
 
+import csv
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -9,8 +11,15 @@ import pytest
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.sequence import Sequence
 
-from medmcp_dicom.tools._series_rules import SeriesHeader, description_contrast, label_series
-from medmcp_dicom.tools.classify_series import classify_series
+import medmcp_dicom.tools.classify_series as cs
+from medmcp_dicom.tools._series_rules import (
+    SeriesHeader,
+    description_contrast,
+    description_weighting,
+    label_series,
+)
+from medmcp_dicom.tools._workspace import detect_workspace_mount
+from medmcp_dicom.tools.classify_series import classify_series, classify_series_detail
 
 # --------------------------------------------------------------------------- helpers
 
@@ -75,7 +84,7 @@ def _all_series(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _one(root: Path) -> dict[str, Any]:
-    (series,) = _all_series(classify_series(root))
+    (series,) = _all_series(classify_series_detail(root))
     return series
 
 
@@ -257,7 +266,7 @@ def test_repeated_t1_protocol_marks_later_series(tmp_path: Path) -> None:
     """Same T1w protocol twice in one study, no other evidence: the later one is 'yes', flagged."""
     _series(tmp_path, "pre", series_number="3", tags={**T1_MPRAGE, "AcquisitionTime": "101000"})
     _series(tmp_path, "post", series_number="9", tags={**T1_MPRAGE, "AcquisitionTime": "103000"})
-    pre, post = _all_series(classify_series(tmp_path))
+    pre, post = _all_series(classify_series_detail(tmp_path))
     assert (pre["series_number"], post["series_number"]) == ("3", "9")
     assert pre["contrast"] == "unknown"
     assert any(e["points_to"] == "pre (hint)" for e in pre["evidence"])
@@ -293,7 +302,7 @@ def test_derived_flags(tmp_path: Path) -> None:
         series_number="2",
         tags={"ImageType": ["ORIGINAL", "PRIMARY", "LOCALIZER"], "SeriesDescription": "localizer"},
     )
-    by_num = {s["series_number"]: s for s in _all_series(classify_series(tmp_path))}
+    by_num = {s["series_number"]: s for s in _all_series(classify_series_detail(tmp_path))}
     assert by_num["1"]["weighting"] == "ADC"
     assert by_num["1"]["derived"] is True
     assert (by_num["2"]["weighting"], by_num["2"]["weighting_detail"]) == ("other", "localizer")
@@ -332,7 +341,7 @@ def test_enhanced_mr_contrast_usage(tmp_path: Path) -> None:
 def test_image_fields_reserved_and_phi_hidden(tmp_path: Path) -> None:
     """Image-based fields exist (null) for a later image check; patient IDs are pseudonymised."""
     _series(tmp_path, "s1", patient_id="REAL-ID", tags=T1_MPRAGE)
-    result = classify_series(tmp_path)
+    result = classify_series_detail(tmp_path)
     s = _all_series(result)[0]
     assert (s["image_weighting"], s["image_contrast"], s["agreement"]) == (None, None, None)
     assert result["patients"][0]["patient_id"] == "PATIENT_001"
@@ -467,5 +476,434 @@ def test_repeated_protocol_respects_pre_description(tmp_path: Path) -> None:
         series_number="9",
         tags={**T1_MPRAGE, "AcquisitionTime": "103000", "SeriesDescription": "AX T1 PRE"},
     )
-    _first, later = _all_series(classify_series(tmp_path))
+    _first, later = _all_series(classify_series_detail(tmp_path))
     assert later["contrast"] == "unknown"
+
+
+# ------------------------------------------------------------- SWI, multi-echo GRE, QSM
+
+GRE_3T: dict[str, Any] = {
+    "ScanningSequence": "GR",
+    "SequenceVariant": "SP",
+    "MRAcquisitionType": "3D",
+    "MagneticFieldStrength": 3,
+    "RepetitionTime": 35,
+    "FlipAngle": 15,
+}
+ME_TE: list[float | None] = [4.92, 9.84, 14.76, 19.68, 24.6, 29.52]
+SIEMENS_M = ["ORIGINAL", "PRIMARY", "M", "ND"]
+SIEMENS_P = ["ORIGINAL", "PRIMARY", "P", "ND"]
+PHILIPS_M = ["ORIGINAL", "PRIMARY", "M_FFE", "M", "FFE"]
+PHILIPS_P = ["ORIGINAL", "PRIMARY", "PHASE MAP", "P", "FFE"]
+GE_ORIG = ["ORIGINAL", "PRIMARY", "OTHER"]
+
+
+def _echo_series(
+    root: Path,
+    description: str,
+    image_types: list[list[str]],
+    echo_times: list[float | None],
+    tags: dict[str, Any],
+) -> None:
+    """One series with every (ImageType, echo) combination over two slice positions."""
+    uid = pydicom.uid.generate_uid()
+    folder = root / "s"
+    folder.mkdir(parents=True)
+    i = 0
+    for it in image_types:
+        for echo, te in enumerate(echo_times, start=1):
+            for pos in range(2):
+                i += 1
+                extra: dict[str, Any] = {"SeriesDescription": description, "ImageType": it}
+                if te is not None:
+                    extra["EchoTime"] = te
+                if len(echo_times) > 1:
+                    extra["EchoNumbers"] = echo
+                _write_mr(
+                    folder / f"{i:03d}.dcm",
+                    series_uid=uid,
+                    instance=i,
+                    position=float(pos),
+                    tags={**tags, **extra},
+                )
+
+
+@pytest.mark.parametrize(
+    ("description", "image_types", "echo_times", "tags", "weighting", "detail", "derived"),
+    [
+        # Siemens multi-echo GRE for QSM: magnitude and phase series
+        ("gre_qsm_6e", [SIEMENS_M], ME_TE, GRE_3T, "other", "multi-echo GRE, magnitude", False),
+        ("gre_qsm_6e", [SIEMENS_P], ME_TE, GRE_3T, "other", "multi-echo GRE, phase", False),
+        # Philips 3D mFFE, magnitude and phase in one series; named after its purpose
+        (
+            "3D_ME_FFE",
+            [PHILIPS_M, PHILIPS_P],
+            [3.1, 8.1, 13.1, 18.1, 23.1, 28.1],
+            {**GRE_3T, "RepetitionTime": 31, "FlipAngle": 17},
+            "other",
+            "multi-echo GRE, magnitude+phase",
+            False,
+        ),
+        ("QSM", [PHILIPS_M], ME_TE, GRE_3T, "other", "multi-echo GRE, magnitude", False),
+        # GE: SWAN is SWI; a plain multi-echo GRE stays multi-echo GRE
+        (
+            "Ax SWAN",
+            [GE_ORIG],
+            [4.5, 9.8, 15.1, 20.4, 25.7, 31.0],
+            GRE_3T,
+            "other",
+            "multi-echo GRE",
+            False,
+        ),
+        (
+            "QSM 3D ME GRE",
+            [GE_ORIG],
+            ME_TE,
+            {**GRE_3T, "FlipAngle": 20},
+            "other",
+            "multi-echo GRE",
+            False,
+        ),
+        # Siemens SWI product series
+        (
+            "t2_swi3d_tra_Mag",
+            [[*SIEMENS_M, "NORM"]],
+            [20.0],
+            {**GRE_3T, "SequenceName": "*swi3d1r"},
+            "SWI",
+            None,
+            False,
+        ),
+        (
+            "t2_swi3d_tra_Pha",
+            [SIEMENS_P],
+            [20.0],
+            {**GRE_3T, "SequenceName": "*swi3d1r"},
+            "SWI",
+            "phase",
+            False,
+        ),
+        (
+            "t2_swi3d_tra_mIP_Images(SW)",
+            [["DERIVED", "PRIMARY", "MNIP", "ND", "NORM"]],
+            [20.0],
+            GRE_3T,
+            "SWI",
+            "minIP",
+            True,
+        ),
+        # Philips SWIp (4 echoes) and its minIP, which carries only the first, short TE
+        (
+            "SWIp",
+            [PHILIPS_M],
+            [7.2, 13.4, 19.6, 25.8],
+            GRE_3T,
+            "other",
+            "multi-echo GRE, magnitude",
+            False,
+        ),
+        # ReproIn name of a Siemens QSM protocol (openneuro ds008825), phase of each echo
+        (
+            "swi-swi_acq-QSM",
+            [["ORIGINAL", "PRIMARY", "P", "DIS3D", "DIS2D", "PHASE"]],
+            [6.34, 12.6, 18.9, 25.2, 31.5],
+            {**GRE_3T, "SequenceName": "*fl3d5r", "RepetitionTime": 33},
+            "other",
+            "multi-echo GRE, phase",
+            False,
+        ),
+        (
+            "mIP_SWIp",
+            [["DERIVED", "PRIMARY", "PROJECTION IMAGE", "M", "FFE"]],
+            [7.2],
+            GRE_3T,
+            "SWI",
+            "minIP",
+            True,
+        ),
+        # QSM maps: scanner-made, and made outside the scanner (secondary capture)
+        (
+            "QSM_Images",
+            [["DERIVED", "PRIMARY", "QSM", "ND"]],
+            [20.0],
+            GRE_3T,
+            "other",
+            "QSM map",
+            True,
+        ),
+        ("QSM", [["DERIVED", "SECONDARY"]], [None], {}, "other", "QSM map", True),
+        (
+            "chimap MEDI",
+            [["DERIVED", "SECONDARY", "OTHER"]],
+            [4.92],
+            GRE_3T,
+            "other",
+            "QSM map",
+            True,
+        ),
+        # Unchanged: ME-MPRAGE stays T1w, a dual-echo SE pair is not multi-echo GRE
+        (
+            "T1_MEMPRAGE",
+            [SIEMENS_M],
+            [1.64, 3.5, 5.36, 7.22],
+            {
+                **GRE_3T,
+                "ScanningSequence": ["GR", "IR"],
+                "RepetitionTime": 2530,
+                "InversionTime": 1100,
+                "FlipAngle": 7,
+            },
+            "T1w",
+            None,
+            False,
+        ),
+        (
+            "PD_T2_tse",
+            [SIEMENS_M],
+            [12.0, 90.0],
+            {"ScanningSequence": "SE", "RepetitionTime": 3000, "MagneticFieldStrength": 3},
+            "PD",
+            None,
+            False,
+        ),
+    ],
+)
+def test_swi_multi_echo_and_qsm(
+    tmp_path: Path,
+    description: str,
+    image_types: list[list[str]],
+    echo_times: list[float | None],
+    tags: dict[str, Any],
+    weighting: str,
+    detail: str | None,
+    derived: bool,
+) -> None:
+    """Vendor-typical SWI / multi-echo GRE / QSM headers are not read as T1w, PD or unknown."""
+    _echo_series(tmp_path, description, image_types, echo_times, tags)
+    s = _one(tmp_path)
+    assert (s["weighting"], s["weighting_detail"], s["derived"]) == (weighting, detail, derived)
+    assert s["echo_times_ms"] == sorted(t for t in echo_times if t is not None)
+
+
+def test_multi_echo_gre_is_not_a_repeated_t1_protocol(tmp_path: Path) -> None:
+    """Two multi-echo GRE series (magnitude, phase) must not pair up as T1w pre/post."""
+    for name, it in (("mag", SIEMENS_M), ("pha", SIEMENS_P)):
+        _echo_series(tmp_path / name, "QSM", [it], ME_TE, {**GRE_3T, "FlipAngle": 20})
+    series = _all_series(classify_series_detail(tmp_path))
+    assert all(s["contrast"] == "unknown" for s in series)
+    assert {s["weighting_detail"] for s in series} == {
+        "multi-echo GRE, magnitude",
+        "multi-echo GRE, phase",
+    }
+
+
+@pytest.mark.parametrize(
+    ("header", "weighting", "detail"),
+    [
+        # NIfTI of one echo (dcm2niix sidecar): EchoNumber 4 alone says multi-echo
+        (
+            _hdr(
+                scanning_sequence=["GR"],
+                te_ms=19.7,
+                tr_ms=35,
+                flip_deg=15,
+                field_t=3,
+                echo_numbers=[4],
+                image_types=[SIEMENS_M],
+            ),
+            "other",
+            "multi-echo GRE, magnitude",
+        ),
+        # QSM map without any header, file name only (BIDS Chimap)
+        (_hdr(description="sub 01 Chimap"), "other", "QSM map"),
+        # QSM map whose sidecar was copied from the first echo
+        (
+            _hdr(
+                description="qsm",
+                scanning_sequence=["GR"],
+                te_ms=4.9,
+                tr_ms=35,
+                flip_deg=15,
+                field_t=3,
+            ),
+            "other",
+            "QSM map",
+        ),
+        (_hdr(description="sub 01 echo 1 part mag MEGRE"), "other", "multi-echo GRE, magnitude"),
+        # Sparse sidecar (EchoTime only), BIDS T2star suffix, six echo files (ds007418)
+        (
+            _hdr(
+                description="sub 01 ses 7t echo 1 part pha T2star",
+                echo_times=[10.2, 14.0, 18.0, 22.0, 26.0, 30.0],
+            ),
+            "other",
+            "multi-echo GRE, phase",
+        ),
+        (_hdr(description="sub 01 echo 1 part phase MEGRE"), "other", "multi-echo GRE, phase"),
+    ],
+)
+def test_swi_qsm_header_rules(header: SeriesHeader, weighting: str, detail: str | None) -> None:
+    """Sidecar-like and name-only headers reach the same labels."""
+    lab = label_series(header)
+    assert (lab.weighting, lab.weighting_detail) == (weighting, detail)
+
+
+def test_multi_echo_described_as_swi_is_flagged(tmp_path: Path) -> None:
+    """Separate echoes named SWI are GRE source images; the label says so and asks."""
+    _echo_series(tmp_path, "t2_swi_me", [SIEMENS_M], ME_TE, GRE_3T)
+    s = _one(tmp_path)
+    assert (s["weighting"], s["weighting_detail"]) == ("other", "multi-echo GRE, magnitude")
+    assert any("description says SWI" in r for r in s["review_reasons"])
+
+
+# --------------------------------------------------------------------------- field maps
+
+
+def test_two_echo_field_map_is_not_t1(tmp_path: Path) -> None:
+    """A 2-echo gre_field_mapping reads as a field map, not as T1w.
+
+    Short TE and long TR pass the GRE rules as T1w; the protocol name decides, so there
+    is no review and no T1w contrast question.
+    """
+    tags = {**GRE_3T, "MRAcquisitionType": "2D", "RepetitionTime": 400, "FlipAngle": 60}
+    _echo_series(tmp_path, "gre_field_mapping", [SIEMENS_M], [5.19, 7.65], tags)
+    s = _one(tmp_path)
+    assert (s["weighting"], s["weighting_detail"]) == ("other", "field map")
+    assert s["needs_review"] is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["gre_field_mapping", "fmap_magnitude", "B0 map", "B0_map_phase", "FieldMap", "field map"],
+)
+def test_field_map_words(text: str) -> None:
+    """Common field-map protocol names read as a field map."""
+    assert description_weighting(text) == ("other", "field map")
+
+
+@pytest.mark.parametrize("text", ["ep2d_diff b0", "t1_mprage", "T2 map", "B0 DWI"])
+def test_not_field_map_words(text: str) -> None:
+    """A bare b0 (diffusion) or a relaxation map is not a field map."""
+    assert description_weighting(text) != ("other", "field map")
+
+
+# --------------------------------------------------------------------------- tool result
+
+
+def _t1_pair(root: Path, patient_id: str = "P1") -> None:
+    """One T1w series with no contrast evidence: needs review."""
+    _series(root, f"{patient_id}_t1", patient_id=patient_id, tags=T1_MPRAGE)
+
+
+def test_tool_result_lists_review_rows_and_writes_details(tmp_path: Path) -> None:
+    """needs_review_series is compact; every series with evidence is in the CSV."""
+    _t1_pair(tmp_path)
+    _series(
+        tmp_path,
+        "t2",
+        series_number="2",
+        tags={"ScanningSequence": "SE", "EchoTime": 100, "RepetitionTime": 4000},
+    )
+    result = classify_series(tmp_path)
+    (row,) = result["needs_review_series"]
+    assert set(row) == {
+        "patient_id",
+        "study_date",
+        "series_number",
+        "series_uid",
+        "series_description",
+        "weighting",
+        "weighting_detail",
+        "contrast",
+        "echo_times_ms",
+        "reasons",
+    }
+    assert (row["weighting"], row["contrast"]) == ("T1w", "unknown")
+    assert row["echo_times_ms"] == [2.98]
+    assert all("evidence" not in s for s in _all_series(result))
+    details = Path(result["details_file"])
+    assert details == tmp_path / ".medmcp" / "classify_series.csv"
+    with details.open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 2
+    assert all(r["evidence"] for r in rows)
+    assert {r["needs_review"] for r in rows} == {"True", "False"}
+    # A second run does not read its own CSV as a DICOM file.
+    assert classify_series(tmp_path)["summary"]["skipped_files"] == 0
+
+
+def test_many_series_stay_out_of_the_result(tmp_path: Path) -> None:
+    """Above 60 series the per-series rows are only in the details file."""
+    for i in range(61):
+        _series(
+            tmp_path,
+            f"t2_{i}",
+            n=1,
+            series_number=str(i),
+            tags={"ScanningSequence": "SE", "EchoTime": 100, "RepetitionTime": 4000},
+        )
+    _t1_pair(tmp_path, "P2")
+    result = classify_series(tmp_path)
+    assert result["patients"] == []
+    assert result["summary"]["mr_series"] == 62
+    assert len(result["needs_review_series"]) == 1
+    assert "details_file" in result["_render"]
+
+
+def _unwritable_root(tmp_path: Path) -> Path:
+    data = tmp_path / "data"
+    _t1_pair(data)
+    (data / ".medmcp").write_text("not a folder")  # mkdir fails like on a read-only mount
+    return data
+
+
+def test_details_fall_back_to_the_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only data folder: the details go to <workspace>/results/medmcp/dicom/."""
+    data = _unwritable_root(tmp_path)
+    monkeypatch.setenv("MEDMCP_WORKSPACE", str(tmp_path / "ws"))
+    result = classify_series(data)
+    details = Path(result["details_file"])
+    assert details.parent == tmp_path / "ws" / "results" / "medmcp" / "dicom"
+    assert details.name.startswith("classify_series-") and details.is_file()
+
+
+def test_no_details_path_when_nothing_is_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a container without a usable workspace there is no dead /tmp path."""
+    data = _unwritable_root(tmp_path)
+    monkeypatch.delenv("MEDMCP_WORKSPACE", raising=False)
+    monkeypatch.setattr(cs, "workspace_root", lambda: None)
+    monkeypatch.setattr(cs, "in_container", lambda: True)
+    result = classify_series(data)
+    assert result["details_file"] is None
+    assert "No per-series file was written" in result["_render"]
+
+
+def test_development_install_uses_the_temp_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside a container and without a workspace, the temp folder is readable."""
+    data = _unwritable_root(tmp_path)
+    monkeypatch.setattr(cs, "workspace_root", lambda: None)
+    monkeypatch.setattr(cs, "in_container", lambda: False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    result = classify_series(data)
+    assert Path(result["details_file"]).parent == tmp_path / "tmp" / "medmcp-dicom"
+
+
+def test_workspace_mount_from_mountinfo(tmp_path: Path) -> None:
+    """The single top-level non-system bind mount is the workspace."""
+    ws = tmp_path / "ws"
+    (ws / "ext").mkdir(parents=True)
+    info = tmp_path / "mountinfo"
+    info.write_text(
+        "1 0 0:1 / / rw - overlay overlay rw\n"
+        "2 1 0:2 / /proc rw - proc proc rw\n"
+        f"3 1 8:1 /x {ws} rw - ext4 /dev/sda1 rw\n"
+        f"4 3 8:2 /y {ws}/ext rw - ext4 /dev/sdb1 rw\n"
+        "5 1 8:1 /z /etc/hosts rw - ext4 /dev/sda1 rw\n"
+    )
+    assert detect_workspace_mount(info) == ws

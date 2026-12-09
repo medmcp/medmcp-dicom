@@ -7,6 +7,7 @@ import pydicom.uid
 import pytest
 from pydicom.dataset import FileDataset, FileMetaDataset
 
+from medmcp_dicom.tools._dicom import scan_series
 from medmcp_dicom.tools.explore_dicom import explore_dicom
 
 
@@ -193,6 +194,16 @@ def test_non_dicom_files_counted_as_skipped(tmp_path: Path) -> None:
     result = explore_dicom(tmp_path)
     assert result["summary"]["skipped_files"] == 2
     assert result["summary"]["instances"] == 0
+
+
+def test_medmcp_side_files_are_not_skipped_files(tmp_path: Path) -> None:
+    """Files under .medmcp (indices, details tables) are not data: not scanned, not counted."""
+    side = tmp_path / ".medmcp" / "dicom"
+    side.mkdir(parents=True)
+    (side / "classify_series.csv").write_text("a,b\n")
+    (tmp_path / "report.pdf").write_bytes(b"%PDF-1.4 fake")
+    assert explore_dicom(tmp_path)["summary"]["skipped_files"] == 1
+    assert scan_series(tmp_path)[1] == 1
 
 
 def test_nonexistent_directory_raises(tmp_path: Path) -> None:

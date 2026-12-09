@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-import os
+import csv
+import hashlib
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -10,6 +12,7 @@ from typing import Any
 import pydicom
 from pydicom.dataset import Dataset
 
+from medmcp_dicom import _outputs
 from medmcp_dicom.tools._series_rules import (
     LABEL_SOURCE,
     Evidence,
@@ -19,6 +22,7 @@ from medmcp_dicom.tools._series_rules import (
     label_series,
     protocol_signature,
 )
+from medmcp_dicom.tools._workspace import MEDMCP_DIR, in_container, walk_data, workspace_root
 
 _CONTRAST_KEYWORDS = (
     "ContrastBolusAgent",
@@ -30,6 +34,8 @@ _CONTRAST_KEYWORDS = (
 )
 _GYRO_MHZ_PER_T = 42.577
 _MAX_DETAIL_SERIES = 60
+_MAX_REVIEW_ROWS = 50
+_DETAILS_NAME = "classify_series.csv"
 
 
 def _str(v: Any) -> str:
@@ -176,6 +182,8 @@ class _Acc:
     b_values: set[float] = field(default_factory=lambda: set())
     b_tag: str = ""
     positions: set[tuple[float, ...]] = field(default_factory=lambda: set())
+    echo_times: set[float] = field(default_factory=lambda: set())
+    echo_numbers: set[int] = field(default_factory=lambda: set())
     first_time: str = ""
 
 
@@ -197,7 +205,7 @@ def _series_number_key(a: _Acc) -> tuple[int, str]:
 def _scan(root: Path) -> tuple[dict[str, _Acc], int]:
     series: dict[str, _Acc] = {}
     skipped = 0
-    for dirpath, _, filenames in os.walk(root):
+    for dirpath, _, filenames in walk_data(root):
         for fname in sorted(filenames):
             try:
                 ds: Dataset = pydicom.dcmread(  # type: ignore[assignment]
@@ -238,6 +246,12 @@ def _scan(root: Path) -> tuple[dict[str, _Acc], int]:
             if bvals:
                 acc.b_values.update(bvals)
                 acc.b_tag = acc.b_tag or btag
+            te = _float(ds.get("EchoTime"))
+            if te is not None and te > 0:
+                acc.echo_times.add(round(te, 3))
+            for n in _list(ds.get("EchoNumbers")):
+                if n.isdigit():
+                    acc.echo_numbers.add(int(n))
             pos = ds.get("ImagePositionPatient")
             if pos is not None:
                 acc.positions.add(tuple(round(float(p), 1) for p in pos))
@@ -299,6 +313,7 @@ def _series_out(acc: _Acc, h: SeriesHeader, lab: SeriesLabel, uid: str) -> dict[
         "series_number": acc.series_number,
         "series_description": h.description,
         "instances": acc.instances,
+        "echo_times_ms": h.echo_times,
         "weighting": lab.weighting,
         "weighting_detail": lab.weighting_detail,
         "contrast": lab.contrast,
@@ -314,43 +329,13 @@ def _series_out(acc: _Acc, h: SeriesHeader, lab: SeriesLabel, uid: str) -> dict[
     }
 
 
-def classify_series(
-    root_dir: Path,
-    include_phi: bool = False,
-    summary_only: bool = False,
-) -> dict[str, Any]:
-    """Label every MRI series under a folder by weighting and contrast, from DICOM headers only.
+def classify_series_detail(root_dir: Path, include_phi: bool = False) -> dict[str, Any]:
+    """Every MR series under ``root_dir`` with its labels and evidence (Python API).
 
-    Only call this tool when the user asks which MRI sequences a dataset contains, or to
-    check sequence or contrast labels before selecting series (e.g. before a BIDS build
-    or a model that needs T1/T1+contrast/T2/FLAIR).
-
-    Reads headers only (no pixel data). For each MR series it returns:
-
-    - ``weighting``: T1w, T2w, FLAIR, PD, DWI, ADC, SWI, other (see ``weighting_detail``:
-      localizer, STIR, T2*w, perfusion, angiography, ...) or unknown. Read from
-      AcquisitionContrast, ScanningSequence, TR/TE/TI/flip angle, b-values and ImageType
-      (dcm2niix's rules), with the description as cross-check or last resort.
-    - ``contrast``: ``yes`` or ``unknown`` — never ``no``. An empty ContrastBolusAgent
-      proves nothing: de-identification blanks it and many scanners never fill it.
-      ``yes`` needs positive evidence: a filled contrast/bolus attribute, a description
-      keyword (post, +C, Gd, KM, ...) or the same T1w protocol repeated later in the study.
-    - ``derived``: not an original acquisition (ImageType DERIVED/ADC/TRACE/SUB/MIP, localizer).
-    - ``needs_review`` with ``review_reasons``, and ``evidence``: each item names the
-      header fields it comes from. ``label_source`` is always ``dicom_header``.
-    - ``image_weighting``/``image_contrast``/``agreement``: reserved for an image-based
-      check; null in this version.
-
-    Args:
-        root_dir: Root directory to scan recursively.
-        include_phi: Include the real PatientID and PatientName. Only set True when the
-            user explicitly asks for patient identifiers.
-        summary_only: Return only the ``summary`` block (counts per weighting/contrast);
-            ``patients`` is then empty.
-
-    Returns:
-        Dict with ``summary`` and ``patients`` (Patient → Study → Series, MR series only),
-        plus ``_render`` with display instructions for this result.
+    The full result behind the ``classify_series`` tool, for other stacks that build on
+    the header labels: ``summary`` and ``patients`` (Patient → Study → Series), each
+    series with ``evidence``, ``review_reasons`` and the reserved image fields. Patient
+    IDs are pseudonymised (``PATIENT_001`` …) unless ``include_phi`` is True.
     """
     root = Path(root_dir)
     if not root.is_dir():
@@ -368,6 +353,8 @@ def classify_series(
         h.b_value_tag = acc.b_tag
         h.instances = acc.instances
         h.positions = len(acc.positions)
+        h.echo_times = sorted(acc.echo_times)
+        h.echo_numbers = sorted(acc.echo_numbers)
         labelled[uid] = (acc, h, label_series(h))
 
     studies: dict[str, list[tuple[_Acc, SeriesHeader, SeriesLabel]]] = {}
@@ -390,57 +377,29 @@ def classify_series(
         derived += lab.derived
 
     patients: list[dict[str, Any]] = []
-    if not summary_only:
-        by_patient: dict[str, dict[str, list[tuple[str, _Acc, SeriesHeader, SeriesLabel]]]] = {}
-        for uid, (acc, h, lab) in labelled.items():
-            by_patient.setdefault(acc.patient_id, {}).setdefault(acc.study_key, []).append(
-                (uid, acc, h, lab)
+    by_patient: dict[str, dict[str, list[tuple[str, _Acc, SeriesHeader, SeriesLabel]]]] = {}
+    for uid, (acc, h, lab) in labelled.items():
+        by_patient.setdefault(acc.patient_id, {}).setdefault(acc.study_key, []).append(
+            (uid, acc, h, lab)
+        )
+    for idx, (pid, pstudies) in enumerate(sorted(by_patient.items()), start=1):
+        entry: dict[str, Any] = {"patient_id": pid if include_phi else f"PATIENT_{idx:03d}"}
+        if include_phi:
+            entry["patient_name"] = str(next(iter(pstudies.values()))[0][1].patient_name)
+        study_list: list[dict[str, Any]] = []
+        for _key, items in sorted(pstudies.items(), key=lambda kv: kv[0]):
+            items.sort(key=lambda it: _series_number_key(it[1]))
+            study_list.append(
+                {
+                    "study_date": items[0][1].study_date,
+                    "study_uids": sorted({it[1].study_uid for it in items}),
+                    "series": [_series_out(acc, h, lab, uid) for uid, acc, h, lab in items],
+                }
             )
-        for idx, (pid, pstudies) in enumerate(sorted(by_patient.items()), start=1):
-            entry: dict[str, Any] = {"patient_id": pid if include_phi else f"PATIENT_{idx:03d}"}
-            if include_phi:
-                entry["patient_name"] = str(next(iter(pstudies.values()))[0][1].patient_name)
-            study_list: list[dict[str, Any]] = []
-            for _key, items in sorted(pstudies.items(), key=lambda kv: kv[0]):
-                items.sort(key=lambda it: _series_number_key(it[1]))
-                study_list.append(
-                    {
-                        "study_date": items[0][1].study_date,
-                        "study_uids": sorted({it[1].study_uid for it in items}),
-                        "series": [_series_out(acc, h, lab, uid) for uid, acc, h, lab in items],
-                    }
-                )
-            entry["studies"] = study_list
-            patients.append(entry)
+        entry["studies"] = study_list
+        patients.append(entry)
 
     n_series = len(labelled)
-    if summary_only or n_series > _MAX_DETAIL_SERIES:
-        detail_rule = (
-            f"• {n_series} MR series: render only the summary tables (weighting counts, contrast, "
-            "review); do NOT list series one by one unless the user asks for a specific patient.\n"
-        )
-    else:
-        detail_rule = (
-            "• Per study, one table: # | Description | Weighting | Contrast | Derived | Review.\n"
-            "  Weighting: append weighting_detail in brackets when weighting is 'other'.\n"
-            "  Review: '⚠ ' + the first review reason, or '—'.\n"
-        )
-    render = (
-        "DISPLAY RULES — follow exactly:\n"
-        f"• Title: **MRI series labels from DICOM headers** — `{root_dir}`\n"
-        "• First line under the title: 'Labels come from the DICOM headers only; "
-        "no image was looked at.'\n"
-        "• Summary table: Weighting | Series (from summary.weighting_counts, as given), then rows\n"
-        "  'Contrast: yes', 'Needs review', 'Derived', 'Non-MR series skipped'.\n"
-        + detail_rule
-        + "• Say once: contrast 'unknown' means the header holds no proof either way — "
-        "it is NOT 'no contrast'. Pre/post status of a T1w series with 'unknown' contrast "
-        "needs the images or the user.\n"
-        "• Use '—' for missing values. Omit UIDs. "
-        "Do not invent labels the result does not contain.\n"
-        "NEXT ACTION: if any series needs review, list the review reasons grouped by reason "
-        "and ask the user to confirm or correct those labels before the series are used further."
-    )
     return {
         "summary": {
             "mr_series": n_series,
@@ -456,5 +415,218 @@ def classify_series(
             "label_source": LABEL_SOURCE,
         },
         "patients": patients,
+    }
+
+
+_CSV_COLUMNS: tuple[str, ...] = (
+    "patient_id",
+    "study_date",
+    "series_number",
+    "series_description",
+    "weighting",
+    "weighting_detail",
+    "contrast",
+    "derived",
+    "needs_review",
+    "review_reasons",
+    "echo_times_ms",
+    "instances",
+    "evidence",
+    "series_uid",
+)
+# Inline per-series fields; evidence and the reserved image fields stay in the file.
+_INLINE_FIELDS = (
+    "series_uid",
+    "series_number",
+    "series_description",
+    "instances",
+    "echo_times_ms",
+    "weighting",
+    "weighting_detail",
+    "contrast",
+    "derived",
+    "needs_review",
+    "review_reasons",
+)
+
+
+def _evidence_text(evidence: list[dict[str, str]]) -> str:
+    return " | ".join(f"{e['label']}={e['points_to']}: {e['from']} ({e['rule']})" for e in evidence)
+
+
+def _details_paths(root: Path) -> list[Path]:
+    """Where the details CSV may go, in order; each a place the agent can read."""
+    key = hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:8]
+    paths = [root / MEDMCP_DIR / _DETAILS_NAME]
+    workspace = workspace_root()
+    if workspace is not None:
+        paths.append(_outputs.results_root(workspace) / "dicom" / f"classify_series-{key}.csv")
+    elif not in_container():
+        # Development install without a workspace: the temp folder is on the same machine.
+        paths.append(Path(tempfile.gettempdir()) / "medmcp-dicom" / f"classify_series-{key}.csv")
+    return paths
+
+
+def _write_details(root: Path, patients: list[dict[str, Any]]) -> Path | None:
+    """One CSV row per series, at the first writable place; None when none is writable."""
+    rows: list[dict[str, Any]] = []
+    for p in patients:
+        for st in p["studies"]:
+            for s in st["series"]:
+                rows.append(
+                    {
+                        "patient_id": p["patient_id"],
+                        "study_date": st["study_date"],
+                        **{k: s[k] for k in _CSV_COLUMNS if k in s},
+                        "review_reasons": "; ".join(s["review_reasons"]),
+                        "echo_times_ms": " ".join(f"{t:g}" for t in s["echo_times_ms"]),
+                        "evidence": _evidence_text(s["evidence"]),
+                    }
+                )
+    for path in _details_paths(root):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(_CSV_COLUMNS))
+                writer.writeheader()
+                writer.writerows(rows)
+            return path
+        except OSError:
+            continue
+    return None
+
+
+def classify_series(
+    root_dir: Path,
+    include_phi: bool = False,
+    summary_only: bool = False,
+) -> dict[str, Any]:
+    """Label every MRI series under a folder by weighting and contrast, from DICOM headers only.
+
+    Call this when the user asks which MRI sequences a dataset contains, or to check
+    sequence or contrast labels before selecting or converting series (e.g. before a BIDS
+    build or a model that needs T1/T1+contrast/T2/FLAIR).
+
+    Reads headers only (no pixel data). Labels per MR series:
+
+    - ``weighting``: T1w, T2w, FLAIR, PD, DWI, ADC, SWI, other (see ``weighting_detail``:
+      localizer, STIR, T2*w, multi-echo GRE, QSM map, field map, perfusion, angiography,
+      ...) or unknown. SWI and multi-echo GRE details say ``phase`` / ``magnitude`` /
+      ``minIP`` when ImageType tells. ``echo_times_ms`` lists the distinct echo times.
+      Read from AcquisitionContrast, ScanningSequence, TR/TE/TI/flip angle, b-values and
+      ImageType (dcm2niix's rules), with the description as cross-check or last resort.
+    - ``contrast``: ``yes`` or ``unknown``, never ``no``. An empty ContrastBolusAgent
+      proves nothing: de-identification blanks it and many scanners never fill it.
+      ``yes`` needs positive evidence: a filled contrast/bolus attribute, a description
+      keyword (post, +C, Gd, KM, ...) or the same T1w protocol repeated later in the study.
+    - ``derived``: not an original acquisition (ImageType DERIVED/ADC/TRACE/SUB/MIP, localizer).
+    - ``needs_review`` with ``review_reasons``.
+
+    The result stays small: ``needs_review_series`` lists only the series to confirm
+    (patient, series number and UID, description, weighting and detail, contrast, echo
+    times, reasons). Every series with its evidence (the header fields behind each label)
+    is in the CSV at ``details_file``: ``<root_dir>/.medmcp/classify_series.csv``, else
+    ``<workspace>/.medmcp/dicom/``; null when neither can be written. ``patients`` lists
+    the series inline only for up to 60 series and without ``summary_only``.
+
+    Args:
+        root_dir: Root directory to scan recursively.
+        include_phi: Use the real PatientID and PatientName. Only set True when the
+            user explicitly asks for patient identifiers.
+        summary_only: Leave ``patients`` empty; ``summary``, ``needs_review_series``
+            and ``details_file`` are still returned.
+
+    Returns:
+        Dict with ``summary``, ``needs_review_series``, ``details_file``, ``patients`` and
+        ``_render`` with display instructions for this result.
+    """
+    full = classify_series_detail(root_dir, include_phi=include_phi)
+    patients: list[dict[str, Any]] = full["patients"]
+    summary: dict[str, Any] = full["summary"]
+    n_series = int(summary["mr_series"])
+    details = _write_details(Path(root_dir), patients)
+
+    review_rows = [
+        {
+            "patient_id": p["patient_id"],
+            "study_date": st["study_date"],
+            "series_number": s["series_number"],
+            "series_uid": s["series_uid"],
+            "series_description": s["series_description"],
+            "weighting": s["weighting"],
+            "weighting_detail": s["weighting_detail"],
+            "contrast": s["contrast"],
+            "echo_times_ms": s["echo_times_ms"],
+            "reasons": s["review_reasons"],
+        }
+        for p in patients
+        for st in p["studies"]
+        for s in st["series"]
+        if s["needs_review"]
+    ]
+    listed = review_rows[:_MAX_REVIEW_ROWS]
+
+    inline = not summary_only and n_series <= _MAX_DETAIL_SERIES
+    inline_patients: list[dict[str, Any]] = []
+    if inline:
+        for p in patients:
+            inline_patients.append(
+                {
+                    **{k: v for k, v in p.items() if k != "studies"},
+                    "studies": [
+                        {
+                            **{k: v for k, v in st.items() if k != "series"},
+                            "series": [{k: s[k] for k in _INLINE_FIELDS} for s in st["series"]],
+                        }
+                        for st in p["studies"]
+                    ],
+                }
+            )
+
+    if inline:
+        detail_rule = (
+            "• Per study, one table: # | Description | Weighting | Contrast | Derived | Review.\n"
+            "  Weighting: append weighting_detail in brackets when weighting is 'other'.\n"
+            "  Review: '⚠ ' + the first review reason, or '—'.\n"
+        )
+    else:
+        detail_rule = (
+            f"• {n_series} MR series: render only the summary table and the review table; "
+            "do NOT list series one by one (they are in details_file).\n"
+        )
+    more = len(review_rows) - len(listed)
+    render = (
+        "DISPLAY RULES — follow exactly:\n"
+        f"• Title: **MRI series labels from DICOM headers** — `{root_dir}`\n"
+        "• First line under the title: 'Labels come from the DICOM headers only; "
+        "no image was looked at.'\n"
+        "• Summary table: Weighting | Series (from summary.weighting_counts, as given), then rows\n"
+        "  'Contrast: yes', 'Needs review', 'Derived', 'Non-MR series skipped'.\n"
+        + detail_rule
+        + "• Needs review: one table from needs_review_series: Patient | # | Description | "
+        "Label (weighting, plus weighting_detail in brackets) | Contrast | Reason (all reasons, "
+        "'; '-joined)"
+        + (f"; then say '{more} more in details_file'" if more > 0 else "")
+        + ". Omit the table when the list is empty.\n"
+        "• Say once: contrast 'unknown' means the header holds no proof either way — "
+        "it is NOT 'no contrast'. Pre/post status of a T1w series with 'unknown' contrast "
+        "needs the images or the user.\n"
+        + (
+            f"• Last line: 'Every series with its evidence: `{details}`'.\n"
+            if details
+            else "• Last line: 'No per-series file was written: neither the data folder nor "
+            "the workspace could be written to.'\n"
+        )
+        + "• Use '—' for missing values. Omit UIDs. "
+        "Do not invent labels the result does not contain.\n"
+        "NEXT ACTION: if any series needs review, ask the user to confirm or correct those "
+        "labels before the series are used further. Within a workflow that already asks the "
+        "user something (e.g. a BIDS conversion proposal), put them in that same question."
+    )
+    return {
+        "summary": summary,
+        "needs_review_series": listed,
+        "details_file": str(details) if details else None,
+        "patients": inline_patients,
         "_render": render,
     }

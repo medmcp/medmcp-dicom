@@ -9,7 +9,10 @@ github.com/rordenlab/dcm2niix, ``console/nii_dicom_batch.cpp``): the standard
 AcquisitionContrast (0008,9209) first, then sequence physics: spin echo by TE/TR,
 gradient echo by an Ernst-angle test scaled with field strength. Inversion recovery,
 diffusion, perfusion, SWI and derived maps are recognised before that from
-ScanningSequence, TI, b-values and ImageType.
+ScanningSequence, TI, b-values and ImageType. A gradient echo with three or more echo
+times is a multi-echo GRE (the source of QSM and R2* maps), not a T1/PD/T2* series, and
+a reconstructed susceptibility map (QSM) is recognised from ImageType or, when the map was
+made outside the scanner, from its description.
 
 Contrast is ``"yes"`` or ``"unknown"``, never ``"no"``: an empty ContrastBolusAgent
 is what de-identification and most scanners leave behind, so it proves nothing.
@@ -37,6 +40,14 @@ _SPOILED_GRE_TR_MS = 50.0  # 3D spoiled GRE (VIBE/SPGR/FLASH) range for the bord
 _BSSFP_NAMES = ("ci3d", "tfi", "trufi", "fiesta", "ssfp", "bffe")
 _BSSFP_WORDS = ("ciss", "fiesta", "truefisp", "trufi", "bffe", "b-ffe", "b_ffe", "bssfp")
 
+_MIN_MULTI_ECHO = 3  # two echoes are a field map or a PD/T2 pair, not a multi-echo GRE
+MULTI_ECHO_GRE = "multi-echo GRE"
+QSM_MAP = "QSM map"
+FIELD_MAP = "field map"
+_QSM_IMAGE_TYPES = frozenset({"QSM", "CHI", "CHIMAP", "SUSCEPTIBILITY"})
+_PHASE_IMAGE_TYPES = frozenset({"P", "PHASE", "P_FFE", "PHASE MAP", "PHA"})
+_MAGNITUDE_IMAGE_TYPES = frozenset({"M", "M_FFE", "MAGNITUDE", "MAG"})
+
 _NONE_LIKE = frozenset({"", "NONE", "NO", "N/A", "NA", "-", "0", "NIL", "NOT USED", "NO CONTRAST"})
 
 
@@ -61,6 +72,8 @@ class SeriesHeader:
     image_types: list[list[str]] = field(default_factory=lambda: [])  # distinct ImageType values
     b_values: list[float] = field(default_factory=lambda: [])  # distinct, from any b-value tag
     b_value_tag: str = ""
+    echo_times: list[float] = field(default_factory=lambda: [])  # distinct TEs (ms)
+    echo_numbers: list[int] = field(default_factory=lambda: [])  # distinct EchoNumbers
     instances: int = 0
     positions: int = 0  # distinct slice positions
     temporal_positions: int = 0  # NumberOfTemporalPositions
@@ -143,8 +156,14 @@ def description_weighting(text: str) -> tuple[str, str] | None:
         return "ADC", ""
     if tok & {"dwi", "diff", "dti", "trace", "diffusion"} or "diff" in t or "dwi" in t:
         return "DWI", ""
+    if _field_map_words(text):
+        return "other", FIELD_MAP
+    if _qsm_words(text):
+        return "other", QSM_MAP
     if tok & {"swi", "swan", "swip", "venobold"} or "swi" in t or "swan" in t:
         return "SWI", ""
+    if _multi_echo_words(text):
+        return "other", MULTI_ECHO_GRE
     if tok & {"perf", "perfusion", "dsc", "dce", "bolus"} or "perf" in t:
         return "other", "perfusion"
     if tok & {"tof", "mra", "angio"}:
@@ -164,6 +183,36 @@ def description_weighting(text: str) -> tuple[str, str] | None:
     if tok & {"pd", "pdw", "proton"}:
         return "PD", ""
     return None
+
+
+def _qsm_words(text: str) -> bool:
+    """Free text names a susceptibility map (QSM, chi map)."""
+    t = text.lower()
+    tok = _tokens(text)
+    return bool(tok & {"qsm", "chimap", "chi", "qsmap"}) or "susceptibility map" in t or "qsm" in t
+
+
+def _field_map_words(text: str) -> bool:
+    """Free text names a B0 field map (gre_field_mapping, fieldmap, fmap, B0 map)."""
+    t = text.lower()
+    tok = _tokens(text)
+    return (
+        bool(tok & {"fieldmap", "fieldmapping", "fmap", "b0map"})
+        or "field map" in t
+        or "field_map" in t
+        or "field-map" in t
+        or ("b0" in tok and bool(tok & {"map", "mapping"}))
+    )
+
+
+def _multi_echo_words(text: str) -> bool:
+    """Free text names a multi-echo gradient echo (ME-GRE, mGRE, mFFE, MEGRE)."""
+    t = text.lower()
+    tok = _tokens(text)
+    if tok & {"megre", "mgre", "mffe", "memgre", "megre3d"}:
+        return True
+    multi = bool(tok & {"me", "multiecho"}) or "multi-echo" in t or "multi echo" in t
+    return multi and bool(tok & {"gre", "ffe", "fl3d", "flash", "gradient"} or "gre" in t)
 
 
 _POST_TOKENS = frozenset(
@@ -216,6 +265,25 @@ def _is_variable_flip(h: SeriesHeader) -> bool:
         any(k in name for k in ("spc", "space", "cube", "vista", "vfl", "tse3d"))
         or ("SE" in h.scanning_sequence and "GR" not in h.scanning_sequence)
     )
+
+
+def n_echoes(h: SeriesHeader) -> int:
+    """Number of echoes in the series: distinct echo times, or the highest EchoNumber."""
+    return max(len(h.echo_times), max(h.echo_numbers, default=0))
+
+
+def image_part(h: SeriesHeader) -> str:
+    """'magnitude', 'phase', 'magnitude+phase' from ImageType (description as fallback)."""
+    it = _all_image_type_tokens(h)
+    phase = bool(it & _PHASE_IMAGE_TYPES)
+    mag = bool(it & _MAGNITUDE_IMAGE_TYPES)
+    if not (phase or mag):
+        tok = _tokens(f"{h.description} {h.protocol}")
+        phase = bool(tok & {"pha", "phase", "ph", "phs"})
+        mag = bool(tok & {"mag", "magnitude"}) and not phase
+    if phase and mag:
+        return "magnitude+phase"
+    return "phase" if phase else "magnitude" if mag else ""
 
 
 def _field_strength(h: SeriesHeader) -> float | None:
@@ -438,8 +506,8 @@ def _bssfp_hint(h: SeriesHeader) -> str:
 
 def _swi_hint(h: SeriesHeader) -> str:
     it = _all_image_type_tokens(h)
-    if it & {"SWI", "MNIP"}:
-        return f"ImageType contains {'/'.join(sorted(it & {'SWI', 'MNIP'}))}"
+    if it & {"SWI", "MNIP", "MINIP"}:
+        return f"ImageType contains {'/'.join(sorted(it & {'SWI', 'MNIP', 'MINIP'}))}"
     if "swi" in h.sequence_name.lower():
         return f"SequenceName={h.sequence_name}"
     return ""
@@ -476,6 +544,7 @@ def _derived_and_maps(h: SeriesHeader, label: SeriesLabel) -> bool:
         "SUBTRACT",
         "MIP",
         "MNIP",
+        "MINIP",
         "MPR",
         "PROJECTION IMAGE",
         "REFORMATTED",
@@ -528,8 +597,16 @@ def _derived_and_maps(h: SeriesHeader, label: SeriesLabel) -> bool:
         return decide("other", "diffusion tensor map", "ImageType marks an FA/tensor map")
     if it & {"TRACEW", "TRACE"}:
         return decide("DWI", None, "ImageType marks a diffusion trace image")
-    if it & {"SWI", "MNIP"}:
-        return decide("SWI", None, "ImageType marks SWI / minimum-intensity projection")
+    if it & _QSM_IMAGE_TYPES:
+        return decide("other", QSM_MAP, "ImageType marks a susceptibility (QSM) map")
+    if "DERIVED" in it and _qsm_words(f"{h.description} {h.protocol}"):
+        return decide(
+            "other", QSM_MAP, "derived series whose description names a susceptibility (QSM) map"
+        )
+    if it & {"MNIP", "MINIP"}:
+        return decide("SWI", "minIP", "ImageType marks a minimum-intensity projection (SWI)")
+    if "SWI" in it:
+        return decide("SWI", None, "ImageType marks SWI")
     if it & {"TTP", "RCBV", "RCBF", "CBF", "CBV", "MTT", "RELCBF", "RELCBV", "TMAX"}:
         return decide("other", "perfusion map", "ImageType marks a perfusion parameter map")
     return False
@@ -551,6 +628,7 @@ def _weighting(h: SeriesHeader, label: SeriesLabel) -> None:
             )
         else:
             _physics_weighting(h, label)
+        _multi_echo(h, label)
     if label.weighting == "T1w" and (
         any(k in h.sequence_name.lower() for k in ("tof", "fl3d1r_t"))
         or "tof" in _tokens(h.description)
@@ -568,6 +646,62 @@ def _weighting(h: SeriesHeader, label: SeriesLabel) -> None:
     # Free text: fallback when physics gives nothing, and a cross-check otherwise.
     text = " ".join(x for x in (h.description, h.protocol) if x)
     desc = description_weighting(text) if text else None
+    _description_check(h, label, text, desc)
+    _add_part(h, label)
+
+
+def _multi_echo(h: SeriesHeader, label: SeriesLabel) -> None:
+    """Three or more echo times in one gradient-echo series: a multi-echo GRE."""
+    n = n_echoes(h)
+    ss = {s.upper() for s in h.scanning_sequence}
+    gre = "GR" in ss or h.acquisition_contrast.upper().strip() == "T2_STAR"
+    if n < _MIN_MULTI_ECHO or not gre or "IR" in ss or "EP" in ss:
+        return
+    if label.weighting not in ("T1w", "PD", "other", "unknown", "SWI"):
+        return
+    if label.weighting == "other" and label.weighting_detail not in ("T2*w", None):
+        return
+    tes = ", ".join(f"{t:g}" for t in sorted(h.echo_times)) or "—"
+    fields = f"ScanningSequence={_seq_str(h)}; {n} echoes; EchoTime={tes} ms"
+    if label.weighting == "SWI":
+        label.weighting_detail = "multi-echo"
+        label.evidence.append(
+            Evidence(
+                "weighting", "SWI (multi-echo)", fields, "susceptibility-weighted, several echoes"
+            )
+        )
+        return
+    replaced = label.weighting if label.weighting != "other" else "T2*w"
+    label.weighting, label.weighting_detail = "other", MULTI_ECHO_GRE
+    label.borderline_gre = False
+    label.evidence.append(
+        Evidence(
+            "weighting",
+            f"other ({MULTI_ECHO_GRE})",
+            fields,
+            f"gradient echo with {n} echo times: multi-echo GRE (QSM / R2* source data); "
+            f"the single-echo rules ({replaced}) do not apply",
+        )
+    )
+
+
+def _add_part(h: SeriesHeader, label: SeriesLabel) -> None:
+    """Say whether a GRE/SWI series holds magnitude or phase images."""
+    if label.weighting == "SWI" and label.weighting_detail != "minIP":
+        part = image_part(h)
+        if part in ("phase", "magnitude+phase"):
+            base = label.weighting_detail
+            label.weighting_detail = f"{base}, {part}" if base else part
+    elif label.weighting == "other" and label.weighting_detail == MULTI_ECHO_GRE:
+        part = image_part(h)
+        if part:
+            label.weighting_detail = f"{MULTI_ECHO_GRE}, {part}"
+
+
+def _description_check(
+    h: SeriesHeader, label: SeriesLabel, text: str, desc: tuple[str, str] | None
+) -> None:
+    """Description as fallback (weighting unknown) and as cross-check (otherwise)."""
     if desc is None:
         if label.weighting == "unknown":
             label.review_reasons.append(
@@ -576,9 +710,59 @@ def _weighting(h: SeriesHeader, label: SeriesLabel) -> None:
         return
     dw, ddetail = desc
     src = f"SeriesDescription/ProtocolName='{text}'"
+    if ddetail == QSM_MAP and label.weighting_detail != QSM_MAP:
+        if label.weighting_detail == MULTI_ECHO_GRE:
+            label.evidence.append(
+                Evidence(
+                    "weighting",
+                    f"other ({MULTI_ECHO_GRE})",
+                    src,
+                    "description names QSM; the series holds the multi-echo source images, "
+                    "not a QSM map",
+                )
+            )
+            return
+        if "ORIGINAL" not in _all_image_type_tokens(h):
+            before = label.weighting
+            label.weighting, label.weighting_detail, label.derived = "other", QSM_MAP, True
+            label.evidence.append(
+                Evidence("weighting", f"other ({QSM_MAP})", src, "description names a QSM map")
+            )
+            label.review_reasons.append(
+                "QSM map read from the description only"
+                + (
+                    f" (acquisition tags, likely copied from the source GRE, say {before})"
+                    if before != "unknown"
+                    else ""
+                )
+            )
+            return
+    if (
+        ddetail == FIELD_MAP
+        and label.weighting in ("T1w", "PD", "T2w", "other")
+        and label.weighting_detail in (None, "T2*w", MULTI_ECHO_GRE)
+    ):
+        # A field map's magnitude/phase images pass the single-echo rules as T1w or PD
+        # (short TE, long TR); the protocol name is what tells.
+        before = label.weighting + (
+            f" ({label.weighting_detail})" if label.weighting_detail else ""
+        )
+        label.weighting, label.weighting_detail = "other", FIELD_MAP
+        label.evidence.append(
+            Evidence(
+                "weighting",
+                f"other ({FIELD_MAP})",
+                src,
+                f"description names a B0 field map; the acquisition rules ({before}) do not apply",
+            )
+        )
+        return
     if label.weighting == "unknown":
         label.weighting = dw  # type: ignore[assignment]
         label.weighting_detail = ddetail or None
+        if dw == "other" and ddetail == "T2*w" and n_echoes(h) >= _MIN_MULTI_ECHO:
+            # Sparse sidecars (EchoTime only): a T2*/GRE name with 3+ echo files.
+            label.weighting_detail = MULTI_ECHO_GRE
         label.evidence.append(
             Evidence("weighting", dw, src, "description keywords only (acquisition tags undecided)")
         )
@@ -589,6 +773,23 @@ def _weighting(h: SeriesHeader, label: SeriesLabel) -> None:
         or (label.weighting == "other" and dw == "other")
         or (label.weighting == "SWI" and dw == "other" and ddetail == "T2*w")
     )
+    if label.weighting == "other" and label.weighting_detail == MULTI_ECHO_GRE and dw == "SWI":
+        # Protocols named "swi" (ReproIn "swi-swi_acq-QSM", GE SWAN) that store every echo
+        # separately are the GRE source images; the SWI image is computed from them.
+        label.evidence.append(
+            Evidence(
+                "weighting",
+                f"other ({MULTI_ECHO_GRE})",
+                src,
+                "description says SWI, but the series holds separate echoes: multi-echo GRE "
+                "source images, not a computed SWI image",
+            )
+        )
+        label.review_reasons.append(
+            f"description says SWI, but the series holds {n_echoes(h)} separate echoes "
+            "(multi-echo GRE); confirm which series is the SWI image"
+        )
+        return
     if label.weighting == "other" and label.weighting_detail == "T2*w" and dw == "SWI":
         label.weighting, label.weighting_detail = "SWI", None
         label.evidence.append(
@@ -601,6 +802,32 @@ def _weighting(h: SeriesHeader, label: SeriesLabel) -> None:
         label.evidence.append(
             Evidence("weighting", "ADC", src, "description names an ADC map of a diffusion series")
         )
+        return
+    if label.weighting == "SWI" and dw == "other" and ddetail == MULTI_ECHO_GRE:
+        same = True
+    if (
+        dw == "SWI"
+        and label.weighting in ("T1w", "PD")
+        and "GR" in {x.upper() for x in h.scanning_sequence}
+    ):
+        # Philips SWIp and its minIP carry the first echo's TE (below the T2* rule), so the
+        # single-echo GRE rules read T1/PD; nobody names a T1 series SWI.
+        before = label.weighting
+        it = _all_image_type_tokens(h)
+        projection = bool(it & {"PROJECTION IMAGE", "MNIP", "MINIP"}) or "mip" in _tokens(text)
+        label.weighting, label.weighting_detail = "SWI", "minIP" if projection else None
+        label.evidence.append(
+            Evidence(
+                "weighting",
+                "SWI",
+                src,
+                f"gradient echo described as SWI; the short-TE rule ({before}) is overridden",
+            )
+        )
+        if not label.derived:
+            label.review_reasons.append(
+                f"SWI read from the description; acquisition tags alone say {before}"
+            )
         return
     if label.weighting == "PD" and label.borderline_gre and dw == "T1w":
         label.weighting = "T1w"

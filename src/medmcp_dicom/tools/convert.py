@@ -11,6 +11,7 @@ from typing import Any
 from medmcp_dicom import _outputs
 from medmcp_dicom.tools._dicom import find_dcm2niix
 from medmcp_dicom.tools._seg import convert_seg, is_seg
+from medmcp_dicom.tools._workspace import is_side_file
 
 STACK = "dicom"
 #: The ``desc-`` value of a DICOM conversion: ``<input folder>_desc-dcm2niix/``.
@@ -132,7 +133,9 @@ def convert_dcm_to_nifti(
         raise ValueError(f"input_dir does not exist or is not a directory: {input_dir}")
 
     input_dir = input_dir.expanduser().resolve()
-    files = sorted(p for p in input_dir.rglob("*") if p.is_file())
+    files = sorted(
+        p for p in input_dir.rglob("*") if p.is_file() and not is_side_file(p, input_dir)
+    )
     seg_files = [p for p in files if is_seg(p)]
     seg_set = set(seg_files)
     image_files = [p for p in files if p not in seg_set]

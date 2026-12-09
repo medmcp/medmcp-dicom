@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import importlib.metadata
-import os
 import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pydicom
+
+from medmcp_dicom.tools._workspace import walk_data
 
 
 def find_dcm2niix() -> str | None:
@@ -67,7 +68,7 @@ def scan_series(root_dir: Path) -> tuple[list[SeriesRecord], int]:
     records: dict[str, SeriesRecord] = {}
     skipped = 0
 
-    for dirpath, _, filenames in os.walk(root_dir):
+    for dirpath, _, filenames in walk_data(root_dir):
         for filename in sorted(filenames):
             filepath = Path(dirpath) / filename
             try:

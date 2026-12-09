@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `classify_series`: the result lists the series to confirm in `needs_review_series` (patient, series, description, weighting and detail, contrast, echo times, reasons) and writes every series with its evidence to `<root_dir>/.medmcp/classify_series.csv` (`details_file`; else `<workspace>/.medmcp/dicom/`, null when neither is writable); per-series rows stay inline only up to 60 series, without evidence, and the tool is declared `writes_new`. Before, the full per-series evidence came back inline (135 KB for 119 series), too large for the agent to read.
+- `dcm-to-bids` skill: `classify_series` runs before the proposal, so the conversion settings and the series to confirm get one "yes", and the conversion starts right after it. Before, the skill asked a second question about the needs-review series after the "yes" and no BIDS dataset was built.
+- `dcm-to-bids` skill: "ask first" notes from an earlier medmcp-cohort index (e.g. a series named T2 that is a gradient echo) join the "Labels to confirm" table of the same proposal. Before, the assistant passed over them and converted without asking.
+
+### Fixed
+
+- `explore_dicom`, `classify_series`, `build_bids_dataset` and `convert_dcm_to_nifti` skip `.medmcp` folders (MedMCP's indices and tables). Before, their files counted as skipped non-DICOM files.
+- `classify_series`: a series whose description names a B0 field map (gre_field_mapping, fmap, B0 map) is `other (field map)`. Before, a 2-echo Siemens field map read as T1w, asked for its contrast and could pass as a pre/post T1w repeat.
+- `classify_series`: a gradient echo with 3 or more echo times is `other (multi-echo GRE)` with magnitude/phase, a QSM map (ImageType QSM, or a derived series or bare NIfTI named QSM/Chimap) is `other (QSM map)`, SWI phase and minIP series say so, Philips SWIp/minIP are SWI, separate echoes named SWI stay multi-echo GRE and are flagged, sparse sidecars with a T2*/GRE name and 3+ echo files count as multi-echo GRE, and each series lists `echo_times_ms`. Before, multi-echo GRE and SWIp read as T1w or PD (a magnitude/phase pair even as a T1w pre/post-contrast repeat) and QSM maps as SWI, PD or unknown.
+- `classify_series`: when the data folder cannot be written, the details table goes to `results/medmcp/dicom/` (MedMCP's file convention), no longer to `<workspace>/.medmcp/dicom/`.
+
 ## [0.4.0] - 2026-12-09
 
 ### Changed

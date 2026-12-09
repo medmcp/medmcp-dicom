@@ -11,55 +11,84 @@ license: Apache-2.0
 
 ## Workflow — dcm-to-bids
 
-### Step 1 — Gather inputs and confirm
+### Step 1 — Gather inputs
 
-Ask the user for two things only. Provide suggested paths for both:
+Two paths are needed. Take them from the request when it names them; ask only for a
+missing one, with a suggested path:
 - **dicom_root**: root directory of the DICOM data (tool scans recursively)
 - **output_dir**: where to write the BIDS dataset
 
-Once you have both paths, **compute** the proposed dataset name as the last
-path component of `dicom_root` with `_bids` appended. For example, if
-`dicom_root` is `/data/study_2024`, the dataset name is `study_2024_bids`.
+The proposed dataset name is the last path component of `dicom_root` with `_bids`
+appended (`/data/study_2024` → `study_2024_bids`).
 
-Then present the concrete values back to the user — fill in the actual strings,
-not placeholders:
+### Step 2 — Check the sequence labels (MR data), before the proposal
+
+Call `classify_series(dicom_root, summary_only=True)` now, before asking anything. Use
+its `summary` and `needs_review_series`; every series with its evidence is in
+`details_file` (do not read that file unless the user asks about a specific series).
+Contrast `unknown` is not "no contrast".
+
+### Step 3 — One proposal, one confirmation
+
+Present the settings and the series to confirm together, with the actual values:
 
 > **Proposed settings**
 > - DICOM source: `/data/study_2024`
 > - BIDS output: `/data/study_2024_bids`
-> - Dataset name: `study_2024`
+> - Dataset name: `study_2024_bids`
+> - Series: 119 MR series (93 T2w, 26 T1w; 27 with contrast `yes`)
 >
-> Reply **yes** to proceed, or provide a different dataset name.
+> **Labels to confirm** (from the DICOM headers; converted either way)
+> | Patient | # | Description | Label | Reason |
+> |---|---|---|---|---|
+> | PATIENT_021 | 301 | _T1_sT1W_2mm | T1w, contrast unknown | no contrast evidence in the header |
+>
+> Every series is converted; file names carry no contrast (`ce-`) label. Series you
+> do not correct are reported with the labels above.
+> Reply **yes** to proceed, or correct a label or the dataset name.
 
-**Do not call any tool until the user replies "yes" (or equivalent explicit
-confirmation). A different dataset name counts as a reply — confirm again with
-the updated name before proceeding.**
+**Notes from an earlier index go into the same table.** When the folder was indexed
+before (medmcp-cohort `index_dataset` / `summarize_dataset` in this chat, or the
+folder's scan table quoted in the context) and a `tell_the_user` line flags series
+to ask about first (e.g. "`_T2_Ax 3D FIESTA` (+38 more): named T2, but a gradient
+echo; ask first"), add one row per flagged group to "Labels to confirm", with the
+note as the Reason and the count (`+38 more`). They are part of this one proposal,
+never a second question, and never dropped.
 
-### Step 1b — Check the sequence labels (MR data)
+Leave out the "Labels to confirm" part when `needs_review_series` is empty and no
+index note flags a series.
+**Do not call `build_bids_dataset` until the user replies "yes" (or equivalent explicit
+confirmation).** A different dataset name or a label correction counts as a reply:
+confirm once more with the update. A "yes" confirms the settings and accepts the
+labels as listed: do not ask about the listed series again.
 
-Before converting MR data, call `classify_series(dicom_root)` and follow its `_render`.
-Series with `needs_review` (unknown weighting, conflicting evidence, T1w with unknown
-contrast) go to the user for confirmation. Contrast `unknown` is not "no contrast":
-only add a BIDS `ce-` label when contrast is `yes` or the user confirms it.
+### Step 4 — Full BIDS conversion
 
-### Step 2 — Full BIDS conversion
-
-Call `build_bids_dataset(dicom_root, output_dir, dataset_name, anonymize=True)`.
+Right after the "yes", call `build_bids_dataset(dicom_root, output_dir, dataset_name,
+anonymize=True)`.
 - `anonymize=True` (default): subject labels are `sub-001`, `sub-002` … only.
 - `anonymize=False`: source patient IDs are also written to `participants.tsv`.
   Only set this if the user explicitly asks for non-anonymous output.
 
 Follow the `_render` instructions in the result.
 
-If `unclassified` is non-empty: display the unclassified series in a separate
-section and ask the user how to handle them (rename manually, skip, or note for
-later). Do **not** re-run the whole conversion just to fix suffix labels.
+In the answer, also list the series from `needs_review_series` (converted without a
+`ce-` label, still unresolved) and any label corrections the user gave.
+`build_bids_dataset` picks the BIDS suffix from the series description and never writes
+a `ce-` entity. If `unclassified` is non-empty: display the unclassified series in a
+separate section and ask the user how to handle them (rename manually, skip, or note
+for later). Do **not** re-run the whole conversion just to fix suffix labels.
 
 ---
 
 ## Gotchas
 
 - **Call on the dataset root**, not a subdirectory — the tool scans recursively.
+- **No second question**: the needs-review series and any "ask first" index notes
+  are part of the Step 3 proposal. After "yes", convert; never stop to ask about
+  them again.
+- **Non-MR data** (CT, PET only): `classify_series` labels MR series only; skip Step 2
+  and leave the "Series" and "Labels to confirm" parts out of the proposal.
 - **dcm2niix required**: `dcm2niix` must be on the PATH.
   If not installed, the tool returns a clear error with installation instructions.
   Do not retry; report the error and the install hint to the user.
