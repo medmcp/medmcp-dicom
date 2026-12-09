@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | `convert_to_nifti`, `mri/aseg.mgz` | `mri_nifti/aseg.nii.gz` | `mri/aseg_desc-nibabel.nii.gz` (+ `.json`) |
 | `convert_to_nifti`, `mpr-4.nifti.hdr` with `output_dir=out` | `out/mpr-4.nii.gz` | `out/mpr-4_desc-nibabel.nii.gz` (+ `.json`) |
 
+### Fixed
+
+- Output names: a source whose name ends in `_` or `-` (dcm2niix's `3000534_.nii.gz`) no longer gives a doubled separator (`3000534__desc-…`); `_outputs.py` from medmcp-template.
+
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
