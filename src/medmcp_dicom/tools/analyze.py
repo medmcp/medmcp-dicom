@@ -11,8 +11,12 @@ from nibabel.fileholders import FileHolder
 from nibabel.openers import ImageOpener
 from nibabel.volumeutils import array_to_file
 
+from medmcp_dicom import _outputs
+
 _HDR, _IMG = ".hdr", ".img"
 _MGH = (".mgz", ".mgh")
+#: The ``desc-`` value of these conversions: ``aseg.mgz`` -> ``aseg_desc-nibabel.nii.gz``.
+METHOD = "nibabel"
 
 
 def _pair_stem(path: Path) -> str | None:
@@ -47,12 +51,19 @@ def pair_partner(hdr: Path) -> Path | None:
     return _partner(hdr, _IMG)
 
 
-def _out_name(hdr: Path) -> str:
-    """``mpr-4.nifti.hdr`` -> ``mpr-4.nii.gz``; ``s002.HDR`` -> ``s002.nii.gz``."""
-    stem = _pair_stem(hdr) or hdr.stem
-    if stem.lower().endswith(".nifti"):
-        stem = stem[: -len(".nifti")]
-    return stem + ".nii.gz"
+def _out_name(source: Path) -> str:
+    """The converted file's name, MedMCP's file convention with the source's stem.
+
+    ``mpr-4.nifti.hdr`` -> ``mpr-4_desc-nibabel.nii.gz``; ``s002.HDR`` ->
+    ``s002_desc-nibabel.nii.gz``; ``aseg.mgz`` -> ``aseg_desc-nibabel.nii.gz``.
+    """
+    if _is_mgh(source):
+        stem = source.name[: -len(source.suffix)]
+    else:
+        stem = _pair_stem(source) or source.stem
+        if stem.lower().endswith(".nifti"):
+            stem = stem[: -len(".nifti")]
+    return _outputs.derived_name(source.with_name(stem + ".nii.gz"), desc=METHOD, ext=".nii.gz")
 
 
 def load_pair(hdr: Path) -> tuple[Any, bool]:
@@ -218,27 +229,33 @@ def convert_to_nifti(
     dimension); reports per file whether the orientation is real or only assumed.
     Never touches the source files; existing outputs are skipped unless ``overwrite``.
 
+    Each file is written beside its source as ``<stem>_desc-nibabel.nii.gz``
+    (``aseg.mgz`` -> ``aseg_desc-nibabel.nii.gz``, ``mpr-4.nifti.hdr`` ->
+    ``mpr-4_desc-nibabel.nii.gz``), with a ``.json`` sidecar naming its source and
+    whether its orientation is only assumed. A source folder that cannot be written
+    sends them to ``results/medmcp/derived/<its path>``.
+
     Args:
         input_path: A .hdr/.img file of a pair, a .mgz/.mgh file, or a folder of them.
-        output_dir: Where to write. Default: a new sibling folder ``<folder>_nifti``.
-        recursive: For a folder, also convert files in subfolders (layout kept).
+        output_dir: A folder the user asked for. Leave empty to write beside each
+            source. A given folder is used as is, with the same file names inside
+            (subfolders kept for ``recursive``).
+        recursive: For a folder, also convert files in subfolders.
         overwrite: Replace existing .nii.gz outputs.
 
     Returns:
         Dict with tell_the_user (plain warnings, say first), written (only files this
         call wrote, with header_type, orientation, orientation_assumed, qform/sform
-        codes, shape, dtype; frames and tr_ms for .mgz/.mgh), skipped (with reason),
-        output_dir and _render.
+        codes, shape, dtype, sidecar; frames and tr_ms for .mgz/.mgh), skipped (with
+        reason), output_dir (the given folder, or where the top-level files went) and
+        _render.
     """
     src = Path(input_path).expanduser().resolve()
     if not src.exists():
         raise FileNotFoundError(f"input_path does not exist: {src}")
     root = src if src.is_dir() else src.parent
-    out_dir = (
-        Path(output_dir).expanduser().resolve()
-        if output_dir
-        else root.parent / f"{root.name}_nifti"
-    )
+    named_dir = Path(output_dir).expanduser().resolve() if output_dir else None
+    out_dir = _outputs.derived_folder(root / "_", named_dir)
 
     if src.is_dir():
         files = [p for p in (src.rglob("*") if recursive else src.iterdir()) if p.is_file()]
@@ -263,8 +280,8 @@ def convert_to_nifti(
         if not mgh and _partner(source, _IMG) is None:
             skipped.append({"source": str(source), "reason": "no matching .img"})
             continue
-        name = source.name[: -len(source.suffix)] + ".nii.gz" if mgh else _out_name(source)
-        out = out_dir / source.parent.relative_to(root) / name
+        target_dir = named_dir / source.parent.relative_to(root) if named_dir else None
+        out = _outputs.derived_folder(source, target_dir) / _out_name(source)
         if out in claimed:
             skipped.append(
                 {"source": str(source), "reason": f"same output name as {claimed[out].name}"}
@@ -286,10 +303,23 @@ def convert_to_nifti(
             skipped.append({"source": str(source), "reason": f"could not convert: {exc}"})
             continue
         claimed[out] = source
+        partner = None if mgh else _partner(source, _IMG)
+        sidecar = _outputs.write_sidecar(
+            out,
+            stack="dicom",
+            tool="convert_to_nifti",
+            sources=[source, *([partner] if partner else [])],
+            parameters={"converter": METHOD},
+            extra={
+                "SourceFormat": info["header_type"],
+                "OrientationAssumed": info["orientation_assumed"],
+            },
+        )
         written.append(
             {
                 "source": str(source),
                 "output": str(out),
+                "sidecar": str(sidecar),
                 "shape": [int(d) for d in img.shape],
                 "dtype": str(img.get_data_dtype().name),
                 **info,
@@ -305,8 +335,9 @@ def convert_to_nifti(
         tell.append(f"{len(skipped)} file(s) skipped; see 'skipped' for reasons")
     tell = [t[:120] for t in tell[:5]]
 
+    where = f"in: {out_dir}" if named_dir else "beside their sources"
     render = (
-        f"Converted {len(written)} file(s) to .nii.gz in: {out_dir}\n"
+        f"Converted {len(written)} file(s) to .nii.gz {where}\n"
         "Say each 'tell_the_user' line first, word for word.\n"
         "Then a table: Source | Output | Header type | Orientation | Assumed?\n"
         "List 'skipped' with reasons if any. NEXT ACTION: show this, then stop."

@@ -26,8 +26,7 @@ def test_warnings_reach_the_result(tmp_path: Path) -> None:
     out = tmp_path / "out"
 
     def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "001_T1.nii.gz").write_bytes(b"x")
+        (Path(cmd[cmd.index("-o") + 1]) / "001_T1.nii.gz").write_bytes(b"x")
         return subprocess.CompletedProcess(cmd, 0, "Warning: Slice spacing varies\n", "")
 
     with (

@@ -115,7 +115,7 @@ def test_integration_converts_dicom(tmp_path: Path) -> None:
     out = tmp_path / "nifti"
     result = convert_dcm_to_nifti(tmp_path, out)
     assert result["total_series"] >= 1
-    nifti_files = list(out.glob("*.nii.gz"))
+    nifti_files = list((out / f"{tmp_path.name}_desc-dcm2niix").glob("*.nii.gz"))
     assert len(nifti_files) >= 1
 
 
@@ -134,10 +134,10 @@ def test_integration_never_overwrites_an_earlier_conversion(tmp_path: Path) -> N
             dicom / f"slice_{i}.dcm", study_uid=study_uid, series_uid=series_uid, slice_index=i
         )
     out = tmp_path / "nifti"
-    convert_dcm_to_nifti(dicom, out)
-    first = {path: path.stat().st_mtime_ns for path in out.iterdir()}
+    folder = Path(convert_dcm_to_nifti(dicom, out)["output_dir"])
+    first = {path: path.stat().st_mtime_ns for path in folder.glob("*.nii.gz")}
     assert first
 
     convert_dcm_to_nifti(dicom, out)
     assert {path: path.stat().st_mtime_ns for path in first} == first
-    assert len(list(out.iterdir())) > len(first)
+    assert len(list(folder.glob("*.nii.gz"))) > len(first)

@@ -78,3 +78,12 @@ later). Do **not** re-run the whole conversion just to fix suffix labels.
 - **Duplicate series per session**: if two series map to the same
   sub/ses/suffix combination, `_run-01` / `_run-02` labels are added
   automatically.
+- **BIDS layout, not MedMCP's file convention**: `build_bids_dataset` writes a raw
+  BIDS dataset at the `output_dir` the user confirmed, in BIDS's own names
+  (`sub-001/ses-01/anat/sub-001_ses-01_T1w.nii.gz`). Do not look for
+  `_desc-` names or provenance sidecars there.
+- **Single-study NIfTI conversion** (`convert_dcm_to_nifti`) writes beside the
+  DICOM folder, into `<folder>_desc-dcm2niix/`, one
+  `<series number>_<description>.nii.gz` per series (e.g.
+  `LIDC-IDRI-0004_desc-dcm2niix/3000534_.nii.gz`). Use the paths in its
+  `converted` list; do not guess them.

@@ -38,7 +38,7 @@ def test_intensity_volume_keeps_values_affine_and_zooms(tmp_path: Path) -> None:
     _mgh(tmp_path / "T1.mgz", data, affine)
     r = convert_to_nifti(tmp_path / "T1.mgz", tmp_path / "out")
     (item,) = r["written"]
-    assert Path(item["output"]).name == "T1.nii.gz"
+    assert Path(item["output"]).name == "T1_desc-nibabel.nii.gz"
     assert item["header_type"] == "FreeSurfer MGZ"
     assert item["orientation"] == "LAS"
     assert item["orientation_assumed"] is False
@@ -60,7 +60,7 @@ def test_int32_label_map_stays_integer(tmp_path: Path) -> None:
     _mgh(tmp_path / "aparc+aseg.mgz", data, np.eye(4))
     r = convert_to_nifti(tmp_path / "aparc+aseg.mgz", tmp_path / "out")
     (item,) = r["written"]
-    assert Path(item["output"]).name == "aparc+aseg.nii.gz"
+    assert Path(item["output"]).name == "aparc+aseg_desc-nibabel.nii.gz"
     assert item["dtype"] == "int32"
     out = _load(item["output"])
     assert out.get_data_dtype() == np.int32
@@ -124,17 +124,35 @@ def test_folder_mixed_no_overwrite_and_name_clash(tmp_path: Path) -> None:
     pair: Any = nib.AnalyzeImage(np.ones((2, 2, 2), np.int16), np.eye(4))  # type: ignore[reportUnknownMemberType]
     nib.save(pair, str(src / "aseg.hdr"))  # type: ignore[reportUnknownMemberType]
     first = convert_to_nifti(src, recursive=True, overwrite=True)
-    assert first["output_dir"] == str(tmp_path / "mri_nifti")
+    assert first["output_dir"] == str(src)
     assert sorted(Path(w["output"]).relative_to(tmp_path).as_posix() for w in first["written"]) == [
-        "mri_nifti/aseg.nii.gz",
-        "mri_nifti/sub/T1.nii.gz",
+        "mri/aseg_desc-nibabel.nii.gz",
+        "mri/sub/T1_desc-nibabel.nii.gz",
     ]
     (clash,) = first["skipped"]
     assert clash["reason"].startswith("same output name as")
-    keep = tmp_path / "mri_nifti" / "aseg.nii.gz"
+    keep = src / "aseg_desc-nibabel.nii.gz"
     keep.write_bytes(b"keep me")
     second = convert_to_nifti(src, recursive=True)
     assert second["written"] == []
     assert all(s["reason"].startswith("output exists") for s in second["skipped"])
     assert keep.read_bytes() == b"keep me"
-    assert sorted(p.name for p in src.iterdir()) == ["aseg.hdr", "aseg.img", "aseg.mgz", "sub"]
+    assert sorted(p.name for p in src.iterdir()) == [
+        "aseg.hdr",
+        "aseg.img",
+        "aseg.mgz",
+        "aseg_desc-nibabel.json",
+        "aseg_desc-nibabel.nii.gz",
+        "sub",
+    ]
+
+
+def test_recursive_into_named_folder_keeps_subfolders(tmp_path: Path) -> None:
+    """With a named output_dir, recursive conversion keeps the source's subfolders."""
+    src = tmp_path / "mri"
+    (src / "sub").mkdir(parents=True)
+    _mgh(src / "sub" / "T1.mgz", np.ones((2, 2, 2), np.float32), np.eye(4))
+    r = convert_to_nifti(src, tmp_path / "out", recursive=True)
+    (item,) = r["written"]
+    assert item["output"] == str(tmp_path / "out" / "sub" / "T1_desc-nibabel.nii.gz")
+    assert Path(item["sidecar"]).is_file()
