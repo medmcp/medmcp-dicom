@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
 ### Changed
 
 - Outputs follow MedMCP's file convention (`_outputs.py`, copied unchanged from medmcp-template; `NAMING.md` there): derived images go beside their source with a `desc-<method>` name, every file gets a `.json` sidecar saying what made it (dcm2niix's own sidecar is extended, not replaced), and a folder the user names is used as given. Before, `convert_dcm_to_nifti` needed an output folder and wrote volumes loose into it, and `convert_to_nifti` wrote into a sibling `<folder>_nifti/`, both without provenance.
