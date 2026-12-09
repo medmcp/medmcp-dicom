@@ -12,6 +12,7 @@ from typing import Any
 import pydicom
 from pydicom.dataset import Dataset
 
+from medmcp_dicom import _outputs
 from medmcp_dicom.tools._series_rules import (
     LABEL_SOURCE,
     Evidence,
@@ -459,7 +460,7 @@ def _details_paths(root: Path) -> list[Path]:
     paths = [root / MEDMCP_DIR / _DETAILS_NAME]
     workspace = workspace_root()
     if workspace is not None:
-        paths.append(workspace / MEDMCP_DIR / "dicom" / f"classify_series-{key}.csv")
+        paths.append(_outputs.results_root(workspace) / "dicom" / f"classify_series-{key}.csv")
     elif not in_container():
         # Development install without a workspace: the temp folder is on the same machine.
         paths.append(Path(tempfile.gettempdir()) / "medmcp-dicom" / f"classify_series-{key}.csv")

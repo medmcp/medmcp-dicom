@@ -860,12 +860,12 @@ def _unwritable_root(tmp_path: Path) -> Path:
 def test_details_fall_back_to_the_workspace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A read-only data folder: the details go to <workspace>/.medmcp/dicom/."""
+    """A read-only data folder: the details go to <workspace>/results/medmcp/dicom/."""
     data = _unwritable_root(tmp_path)
     monkeypatch.setenv("MEDMCP_WORKSPACE", str(tmp_path / "ws"))
     result = classify_series(data)
     details = Path(result["details_file"])
-    assert details.parent == tmp_path / "ws" / ".medmcp" / "dicom"
+    assert details.parent == tmp_path / "ws" / "results" / "medmcp" / "dicom"
     assert details.name.startswith("classify_series-") and details.is_file()
 
 
