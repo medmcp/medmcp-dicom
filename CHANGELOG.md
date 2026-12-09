@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Outputs follow MedMCP's file convention (`_outputs.py`, copied unchanged from medmcp-template; `NAMING.md` there): derived images go beside their source with a `desc-<method>` name, every file gets a `.json` sidecar saying what made it (dcm2niix's own sidecar is extended, not replaced), and a folder the user names is used as given. Before, `convert_dcm_to_nifti` needed an output folder and wrote volumes loose into it, and `convert_to_nifti` wrote into a sibling `<folder>_nifti/`, both without provenance.
+- `convert_dcm_to_nifti`: `output_dir` is optional. By default the volumes go into `<export>_desc-dcm2niix/` beside the DICOM folder (never into it); with `output_dir`, that folder is made inside it, so several exports converted into one folder no longer collide. Inside, series keep dcm2niix's `<series number>_<description>` names. The result adds `output_dir` and `sidecar_path`; a call that writes nothing leaves no empty folder.
+- `convert_dcm_to_nifti`: a DICOM SEG label map is `_dseg.nii.gz` with a `_dseg.tsv` (`index`, `name`) naming its labels; overlapping segments are `_label-<segment>_mask.nii.gz`.
+- `convert_to_nifti`: each file is written beside its source as `<stem>_desc-nibabel.nii.gz` with a sidecar recording its source and whether the orientation is only assumed; `written` entries carry `sidecar`.
+- `build_bids_dataset` is unchanged and documented as the exception: a raw BIDS dataset keeps BIDS's own layout and names.
+
+| Tool | Before | After |
+|---|---|---|
+| `convert_dcm_to_nifti` (export `/data/LIDC-IDRI-0004`, `output_dir=/data`) | `/data/3000534_.nii.gz`, `/data/3000534_.json` | `/data/LIDC-IDRI-0004_desc-dcm2niix/3000534_.nii.gz`, `…/3000534_.json` (+ `/data/LIDC-IDRI-0004_desc-dcm2niix.json`) |
+| `convert_dcm_to_nifti`, no `output_dir` | required | `/data/LIDC-IDRI-0004_desc-dcm2niix/3000534_.nii.gz` (same as above) |
+| `convert_dcm_to_nifti`, SEG label map | `300_Tumour_segmentation_seg.nii.gz` | `300_Tumour_segmentation_dseg.nii.gz` + `_dseg.tsv` |
+| `convert_dcm_to_nifti`, overlapping SEG masks | `300_Tumour_segmentation_seg-1.nii.gz` | `300_Tumour_segmentation_label-WholeTumour_mask.nii.gz` |
+| `convert_to_nifti`, `mri/aseg.mgz` | `mri_nifti/aseg.nii.gz` | `mri/aseg_desc-nibabel.nii.gz` (+ `.json`) |
+| `convert_to_nifti`, `mpr-4.nifti.hdr` with `output_dir=out` | `out/mpr-4.nii.gz` | `out/mpr-4_desc-nibabel.nii.gz` (+ `.json`) |
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

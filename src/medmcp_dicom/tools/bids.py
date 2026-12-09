@@ -306,10 +306,17 @@ def build_bids_dataset(
     ``sub-002`` …). When *anonymize* is ``False`` the source patient IDs are
     also recorded in ``participants.tsv``.
 
+    The result is a raw BIDS dataset, so it keeps BIDS's own layout and names
+    (``sub-001/ses-01/anat/sub-001_ses-01_T1w.nii.gz``, dcm2niix's ``.json`` beside
+    each image, ``dataset_description.json`` at the root) instead of MedMCP's
+    file convention (``<stem>_desc-<method>`` beside the source, ``.json``
+    provenance sidecars): BIDS tools and validators read only that layout. For the
+    same reason *output_dir* has no default: the dataset root is the user's choice.
+
     Args:
         dicom_root: Root directory containing DICOM files (scanned recursively).
-        output_dir: Destination for the BIDS dataset. Created if absent. Must
-            not overlap with *dicom_root*.
+        output_dir: Destination for the BIDS dataset (its root), used as given.
+            Created if absent. Must not overlap with *dicom_root*.
         dataset_name: Value for the ``Name`` field in ``dataset_description.json``.
             Defaults to ``<dicom_root directory name>_bids`` when not provided.
         anonymize: When ``True`` (default), only anonymous ``sub-XXX`` labels

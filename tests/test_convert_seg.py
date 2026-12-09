@@ -130,7 +130,7 @@ def test_dcm2niix_only_sees_the_images_next_to_a_seg(tmp_path: Path) -> None:
     def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         source = Path(cmd[-1])
         seen.append(sorted(p.name for p in source.iterdir()))
-        (out / "001_CT.nii.gz").write_bytes(b"x")
+        (Path(cmd[cmd.index("-o") + 1]) / "001_CT.nii.gz").write_bytes(b"x")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     with (

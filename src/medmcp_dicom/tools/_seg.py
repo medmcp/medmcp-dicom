@@ -3,7 +3,8 @@
 dcm2niix treats a SEG like an image: it writes a 4D stack of the binary frames, on a
 grid that is not the source series' and without the segment names. highdicom reads the
 segments and their geometry instead; this module writes one label map per SEG (label
-value = segment number) and a JSON sidecar naming each segment.
+value = segment number, ``<series>_<description>_dseg.nii.gz``), the ``_dseg.tsv`` that
+names its labels, and a JSON sidecar naming each segment.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import json
 import re
 from pathlib import Path
 from typing import Any, cast
+
+from medmcp_dicom import _outputs
 
 #: SOP Class UID of DICOM Segmentation Storage.
 SEG_SOP_CLASS = "1.2.840.10008.5.1.4.1.1.66.4"
@@ -41,13 +44,28 @@ def _safe_name(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")[:60] or "segmentation"
 
 
+def _mask_labels(segments: dict[int, str]) -> dict[int, str]:
+    """``label-`` values per segment number: the camelCase segment name, made unique."""
+    values: dict[int, str] = {}
+    for number, name in segments.items():
+        try:
+            values[number] = _outputs.entity_value(name)
+        except ValueError:
+            values[number] = f"segment{number}"
+    counts = {v: list(values.values()).count(v) for v in values.values()}
+    return {n: (v if counts[v] == 1 else f"{v}{n}") for n, v in values.items()}
+
+
 def convert_seg(path: Path, output_dir: Path) -> dict[str, Any]:
     """Write the SEG at *path* as NIfTI label map(s) in *output_dir*; describe the result.
 
-    Non-overlapping segments go into one label map (value = segment number). When
+    Non-overlapping segments go into one label map (value = segment number),
+    ``<series>_<description>_dseg.nii.gz`` with a ``_dseg.tsv`` naming its labels. When
     segments overlap, which one label map cannot hold, each segment becomes its own
-    binary mask instead. The volume spans the frames the SEG contains, placed in the
-    scanner space of its source series by its affine.
+    binary mask instead, ``<series>_<description>_label-<segment>_mask.nii.gz``. The
+    volume spans the frames the SEG contains, placed in the scanner space of its source
+    series by its affine. An existing file is never overwritten: a second conversion
+    gets ``_2``, ``_3``, ... before the suffix.
     """
     import highdicom as hd
     import nibabel as nib
@@ -64,30 +82,33 @@ def convert_seg(path: Path, output_dir: Path) -> dict[str, Any]:
     ras = np.diag(_LPS_TO_RAS)
     notes: list[str] = []
 
-    def write(array: Any, affine: Any, name: str) -> str:
-        target = output_dir / f"{name}.nii.gz"
+    def write(array: Any, affine: Any, tail: str) -> str:
+        target = output_dir / f"{stem}_{tail}.nii.gz"
         k = 1
         while target.exists():  # never overwrite an earlier conversion
             k += 1
-            target = output_dir / f"{name}_{k}.nii.gz"
+            target = output_dir / f"{stem}_{k}_{tail}.nii.gz"
         image = cast("Any", nib.Nifti1Image)(np.asarray(array, dtype=np.uint16), ras @ affine)
         cast("Any", nib).save(image, str(target))
         return str(target)
 
     files: list[str] = []
+    tables: list[str] = []
     volume: Any = None
     try:
         volume = seg.get_volume(combine_segments=True)
-        files.append(write(volume.array, volume.affine, f"{stem}_seg"))
+        files.append(write(volume.array, volume.affine, "dseg"))
+        tables.append(str(_outputs.write_label_table(files[0], segments)))
         layout = "label map: voxel value = segment number"
     except Exception as exc:  # overlapping segments cannot share one label map
         notes.append(f"segments overlap, so each is a separate binary mask ({exc})")
         layout = "one binary mask per segment"
+        labels = _mask_labels(segments)
         for seg_number in segments:
             volume = seg.get_volume(segment_numbers=[seg_number], combine_segments=True)
-            files.append(write(volume.array, volume.affine, f"{stem}_seg-{seg_number}"))
+            files.append(write(volume.array, volume.affine, f"label-{labels[seg_number]}_mask"))
     shape = list(volume.array.shape)
-    sidecar = Path(files[0]).with_name(Path(files[0]).name[: -len(".nii.gz")] + ".json")
+    sidecar = _outputs.sidecar_path(files[0])
     meta = {
         "Modality": "SEG",
         "SeriesDescription": description,
@@ -106,7 +127,7 @@ def convert_seg(path: Path, output_dir: Path) -> dict[str, Any]:
     return {
         "nifti": files[0],
         "json": str(sidecar),
-        "extra_files": files[1:],
+        "extra_files": files[1:] + tables,
         "series_description": description,
         "modality": "SEG",
         "series_number": number,

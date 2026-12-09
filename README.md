@@ -22,10 +22,29 @@ DICOM data discovery, conversion, and BIDS organisation tools for the [medmcp](h
 | `explore_dicom` | Scan a directory tree and return a structured inventory of DICOM data grouped by Patient → Study → Series | `root_dir: Path`, `include_phi: bool = False`, `summary_only: bool = True` | `{"summary": {...}, "patients": [...], "_render": "..."}` |
 | `classify_series` | Label every MRI series from its DICOM headers: weighting (T1w/T2w/FLAIR/PD/DWI/ADC/SWI/other/unknown), contrast (`yes` or `unknown`, never `no` from an empty tag), derived flag, `needs_review` with reasons, and the header fields behind each label (`evidence`). `image_weighting`/`image_contrast`/`agreement` are reserved for a later image check | `root_dir: Path`, `include_phi: bool = False`, `summary_only: bool = False` | `{"summary": {...}, "patients": [...], "_render": "..."}` |
 | `explore_bids` | Scan a BIDS dataset directory and return a structured inventory grouped by Subject → Session → Datatype | `bids_dir: Path`, `summary_only: bool = True` | `{"summary": {...}, "subjects": [...], "_render": "..."}` |
-| `convert_dcm_to_nifti` | Convert all DICOM series in a directory to compressed NIfTI (`.nii.gz`) with JSON sidecars. For single-study use; for full datasets use `build_bids_dataset` | `input_dir: Path`, `output_dir: Path` | `{"converted": [...] (only files written by this call), "total_series": N, "already_in_output_dir": [...], "warnings": [...], "_render": "..."}` |
-| `build_bids_dataset` | Convert a DICOM directory tree into a BIDS-organised dataset. Load the `dcm-to-bids` skill before calling | `dicom_root: Path`, `output_dir: Path`, `dataset_name: str \| None = None`, `anonymize: bool = True` | `{"output_dir": "...", "subjects": N, "sessions": N, "files_created": N, ..., "_render": "..."}` |
+| `convert_dcm_to_nifti` | Convert all DICOM series in a directory to compressed NIfTI (`.nii.gz`), written beside the export in `<export>_desc-dcm2niix/` as `<series number>_<description>.nii.gz`, each with dcm2niix's JSON sidecar extended by provenance. SEG objects become `_dseg.nii.gz` label maps with a `_dseg.tsv`. For single-study use; for full datasets use `build_bids_dataset` | `input_dir: Path`, `output_dir: Path \| None = None` | `{"converted": [...] (only files written by this call), "total_series": N, "output_dir": "...", "sidecar_path": "...", "already_in_output_dir": [...], "warnings": [...], "_render": "..."}` |
+| `build_bids_dataset` | Convert a DICOM directory tree into a BIDS-organised dataset. Keeps BIDS's own layout and names (exception to the file convention). Load the `dcm-to-bids` skill before calling | `dicom_root: Path`, `output_dir: Path`, `dataset_name: str \| None = None`, `anonymize: bool = True` | `{"output_dir": "...", "subjects": N, "sessions": N, "files_created": N, ..., "_render": "..."}` |
 | `inspect_nifti` | Read a NIfTI file's header and return structured metadata (shape, voxel size, TR, orientation, dtype, file size, NIfTI version). Read-only; no pixel data loaded | `path: Path` | `{"path": "...", "shape": [...], "voxel_size_mm": [...], "tr_sec": float\|null, "n_volumes": int\|null, "dtype": "...", "orientation": "...", "file_size_mb": float, "nifti_version": int, "_render": "..."}` |
-| `convert_to_nifti` | Convert Analyze 7.5 / NIfTI-1 `.hdr/.img` pairs and FreeSurfer `.mgz/.mgh` volumes to `.nii.gz` (affine, voxel size and dtype kept; label maps stay integer; MGH frames become 4D), reporting whether orientation is real or only assumed. No FreeSurfer install needed. Never overwrites | `input_path: Path`, `output_dir: Path \| None = None`, `recursive: bool = False`, `overwrite: bool = False` | `{"tell_the_user": [...], "written": [...], "skipped": [...], "output_dir": "...", "_render": "..."}` |
+| `convert_to_nifti` | Convert Analyze 7.5 / NIfTI-1 `.hdr/.img` pairs and FreeSurfer `.mgz/.mgh` volumes to `.nii.gz` (affine, voxel size and dtype kept; label maps stay integer; MGH frames become 4D), reporting whether orientation is real or only assumed. Each file is written beside its source as `<stem>_desc-nibabel.nii.gz` with a `.json` sidecar. No FreeSurfer install needed. Never overwrites | `input_path: Path`, `output_dir: Path \| None = None`, `recursive: bool = False`, `overwrite: bool = False` | `{"tell_the_user": [...], "written": [...] (each with its sidecar), "skipped": [...], "output_dir": "...", "_render": "..."}` |
+
+### Where outputs go
+
+The stack follows MedMCP's file convention (`NAMING.md` in
+[medmcp-template](https://github.com/medmcp/medmcp-template); the module is
+`src/medmcp_dicom/_outputs.py`, a byte-for-byte copy). A folder the user names
+(`output_dir`) is always used as given.
+
+| Tool | Default place and name |
+|---|---|
+| `convert_dcm_to_nifti` | `<export>_desc-dcm2niix/<series number>_<description>.nii.gz` beside the DICOM folder (e.g. `LIDC-IDRI-0004_desc-dcm2niix/3000534_.nii.gz`), never inside it; `<export>_desc-dcm2niix.json` beside that folder. With `output_dir`, the `<export>_desc-dcm2niix/` folder is made inside it |
+| `convert_to_nifti` | `<stem>_desc-nibabel.nii.gz` beside each source (`aseg.mgz` → `aseg_desc-nibabel.nii.gz`) |
+| `build_bids_dataset` | Exception: a raw BIDS dataset at the given `output_dir`, in BIDS's own layout and names |
+
+Every file written gets a `.json` sidecar (`Sources`, `GeneratedBy`, `Parameters`,
+`Created`); dcm2niix's own sidecar is extended, not replaced. A source folder that
+cannot be written sends the output to `results/medmcp/derived/<its path>`. The
+read-only tools (`explore_dicom`, `classify_series`, `explore_bids`,
+`inspect_nifti`) write nothing. The stack keeps no workspace state.
 
 ## Skill inventory
 
